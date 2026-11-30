@@ -30,6 +30,7 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using Azure.Storage.Queues;
+    using DurableTask.AzureStorage.Http;
     using DurableTask.AzureStorage.Storage;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json.Linq;
@@ -353,6 +354,169 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow('q', false)]
+        [DataRow('q', true)]
+        [DataRow('t', false)]
+        [DataRow('t', true)]
+        [DataRow('b', false)]
+        [DataRow('b', true)]
+        public async Task Requests_AuthenticationRetryUsesTheRefreshedSas(char service, bool synchronous)
+        {
+            // 1. Expire the SAS after the SDK has signed the first request.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            DateTimeOffset expiry = storage.Expiry;
+            storage.WorkloadFailures = 1;
+            storage.BeforeWorkloadFailure = () =>
+            {
+                storage.ServerTime = expiry.AddSeconds(1);
+                return Task.CompletedTask;
+            };
+
+            // 2. Retry the same body with the new SAS and no identity token.
+            await storage.SendWorkloadAsync(service, manager, synchronous);
+            Assert.AreEqual(2, storage.Workload.Count);
+            Dictionary<string, string> first = Query(storage.Workload[0].Query);
+            Dictionary<string, string> retry = Query(storage.Workload[1].Query);
+            Assert.AreEqual(expiry, DateTimeOffset.Parse(first["se"], CultureInfo.InvariantCulture));
+            Assert.AreEqual(storage.Expiry, DateTimeOffset.Parse(retry["se"], CultureInfo.InvariantCulture));
+            Assert.IsTrue(storage.Expiry > expiry);
+            Assert.AreNotEqual(first["sig"], retry["sig"]);
+            Assert.AreEqual(storage.WorkloadBodies[0], storage.WorkloadBodies[1]);
+            Assert.AreEqual("30", retry["timeout"]);
+            Assert.AreEqual(3, storage.KeyRequests);
+            if (service != 'b')
+            {
+                Assert.IsTrue(storage.WorkloadVersions.All(version => version == TableUserDelegationKey.ServiceVersion));
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task Requests_AuthenticationRetryStopsAfterOneRetryOrDrain(bool synchronous, bool ending)
+        {
+            // 1. Reject both attempts, or close the gate after the first rejection.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            storage.WorkloadFailures = 2;
+            if (ending)
+            {
+                storage.BeforeWorkloadFailure = storage.EndAsync;
+            }
+
+            // 2. Drain prevents another send; a second rejection reaches the caller.
+            if (ending)
+            {
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => storage.SendWorkloadAsync('q', manager, synchronous));
+            }
+            else
+            {
+                RequestFailedException error = await Assert.ThrowsExceptionAsync<RequestFailedException>(
+                    () => storage.SendWorkloadAsync('q', manager, synchronous));
+                Assert.AreEqual("AuthenticationFailed", error.ErrorCode);
+            }
+            Assert.AreEqual(ending ? 1 : 2, storage.Workload.Count);
+        }
+
+        [DataTestMethod]
+        [DataRow(403, "AuthenticationFailed", true)]
+        [DataRow(403, "AuthorizationPermissionMismatch", false)]
+        [DataRow(403, null, false)]
+        [DataRow(401, "AuthenticationFailed", false)]
+        [DataRow(503, "ServerBusy", false)]
+        public async Task Requests_OnlyAuthenticationFailedResponsesRefresh(int status, string? code, bool retry)
+        {
+            // 1. Return the chosen error without expiring the current SAS.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            int reads = storage.GateReads;
+            storage.WorkloadFailures = 1;
+            storage.WorkloadFailureStatus = (HttpStatusCode)status;
+            storage.WorkloadFailureCode = code;
+
+            // 2. Only the authentication error refreshes and retries the request.
+            if (retry)
+            {
+                await storage.SendWorkloadAsync('q', manager, synchronous: false);
+            }
+            else
+            {
+                await Assert.ThrowsExceptionAsync<RequestFailedException>(
+                    () => storage.SendWorkloadAsync('q', manager, synchronous: false));
+            }
+            Assert.AreEqual(retry ? 2 : 1, storage.Workload.Count);
+            Assert.AreEqual(reads + (retry ? 1 : 0), storage.GateReads);
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Requests_SdkRetryKeepsOneTimeoutAndRechecksDrain(bool ending)
+        {
+            // 1. Let the SDK retry a transient Storage failure.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            storage.WorkloadRetries = 1;
+            storage.WorkloadFailures = 1;
+            storage.WorkloadFailureStatus = HttpStatusCode.ServiceUnavailable;
+            storage.WorkloadFailureCode = "ServerBusy";
+            if (ending)
+            {
+                storage.BeforeWorkloadFailure = async () =>
+                {
+                    await storage.EndAsync();
+                    await manager.RefreshAsync(default);
+                };
+            }
+
+            // 2. Each retry checks access and replaces the existing timeout.
+            if (ending)
+            {
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => storage.SendWorkloadAsync('q', manager, synchronous: false));
+            }
+            else
+            {
+                await storage.SendWorkloadAsync('q', manager, synchronous: false);
+            }
+            Assert.AreEqual(ending ? 1 : 2, storage.Workload.Count);
+            foreach (Uri uri in storage.Workload)
+            {
+                Assert.AreEqual("30", Query(uri.Query)["timeout"]);
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task Requests_CancellationPreventsAuthenticationRetry(bool synchronous)
+        {
+            // 1. Cancel the caller after Storage rejects the first request.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            using CancellationTokenSource cancellation = new();
+            storage.WorkloadFailures = 1;
+            storage.BeforeWorkloadFailure = () =>
+            {
+                cancellation.Cancel();
+                return Task.CompletedTask;
+            };
+
+            // 2. Renewal observes cancellation before another request is sent.
+            await AssertCanceledAsync(storage.SendWorkloadAsync('q', manager, synchronous, cancellation.Token));
+            Assert.AreEqual(1, storage.Workload.Count);
+        }
+
         static async Task AssertCanceledAsync(Task task)
         {
             try
@@ -404,7 +568,16 @@ namespace DurableTask.AzureStorage.Tests
             public DateTimeOffset ServerTime { get; set; } = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
             public JObject? Row { get; set; }
             public DateTimeOffset Expiry => this.Row!["AccessExpiresAt"]!.ToObject<DateTimeOffset>();
+            public int GateReads { get; private set; }
             public int GateWrites { get; private set; }
+            public int WorkloadFailures { get; set; }
+            public int WorkloadRetries { get; set; }
+            public HttpStatusCode WorkloadFailureStatus { get; set; } = HttpStatusCode.Forbidden;
+            public string? WorkloadFailureCode { get; set; } = "AuthenticationFailed";
+            public Func<Task>? BeforeWorkloadFailure { get; set; }
+            public List<Uri> Workload { get; } = new();
+            public List<string> WorkloadBodies { get; } = new();
+            public List<string> WorkloadVersions { get; } = new();
             public int KeyRequests { get; private set; }
             public int Conflicts { get; private set; }
             public int EndingCalls { get; private set; }
@@ -429,6 +602,43 @@ namespace DurableTask.AzureStorage.Tests
                 AzureStorageMigration.Gate gate = (await this.Control.ReadAsync(default, this.MigrationId))!;
                 gate.IsMigrationEnding = true;
                 Assert.IsTrue(await this.Control.TryUpdateAsync(gate, default));
+            }
+
+            public async Task SendWorkloadAsync(char service, MigrationSasManager manager, bool synchronous, CancellationToken cancellationToken = default)
+            {
+                switch (service)
+                {
+                    case 'q':
+                        QueueClient queue = new(new Uri("https://account.queue.core.windows.net/workload"),
+                            manager.GetCredential('q', "workload"), this.WorkloadOptions(new QueueClientOptions(), manager, true));
+                        if (synchronous) queue.SendMessage("payload", cancellationToken);
+                        else await queue.SendMessageAsync("payload", cancellationToken);
+                        break;
+                    case 't':
+                        TableClient table = new(new Uri("https://account.table.core.windows.net/Workload"),
+                            manager.GetCredential('t', "Workload"), this.WorkloadOptions(new TableClientOptions(), manager, true));
+                        if (synchronous) table.AddEntity(new TableEntity("instance", string.Empty), cancellationToken);
+                        else await table.AddEntityAsync(new TableEntity("instance", string.Empty), cancellationToken);
+                        break;
+                    case 'b':
+                        BlobClient blob = new(new Uri("https://account.blob.core.windows.net/workload/payload"),
+                            manager.GetCredential('b', "workload"), this.WorkloadOptions(new BlobClientOptions(), manager, false));
+                        if (synchronous) blob.Upload(BinaryData.FromString("payload"), overwrite: true, cancellationToken);
+                        else await blob.UploadAsync(BinaryData.FromString("payload"), overwrite: true, cancellationToken);
+                        break;
+                    default:
+                        throw new ArgumentOutOfRangeException(nameof(service));
+                }
+            }
+
+            T WorkloadOptions<T>(T options, MigrationSasManager manager, bool delegationVersion) where T : ClientOptions
+            {
+                options.Transport = this;
+                options.Retry.MaxRetries = this.WorkloadRetries;
+                options.Retry.Delay = TimeSpan.Zero;
+                options.AddPolicy(new MigrationSasRetryPolicy(manager), HttpPipelinePosition.PerCall);
+                options.AddPolicy(new MigrationRequestPolicy(manager, delegationVersion), HttpPipelinePosition.PerRetry);
+                return options;
             }
 
             T Options<T>(T options) where T : ClientOptions
@@ -460,9 +670,37 @@ namespace DurableTask.AzureStorage.Tests
                     return this.Response(HttpStatusCode.OK, body.ToString(), "application/xml");
                 }
 
+                if (!uri.AbsolutePath.StartsWith("/TestHubMigrationCtrl", StringComparison.Ordinal))
+                {
+                    this.Workload.Add(uri);
+                    this.WorkloadBodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync());
+                    this.WorkloadVersions.Add(request.Headers.GetValues("x-ms-version").Single());
+                    Assert.IsNull(request.Headers.Authorization, "SAS requests must not use identity authentication.");
+                    if (this.WorkloadFailures > 0)
+                    {
+                        this.WorkloadFailures--;
+                        Func<Task>? hook = this.BeforeWorkloadFailure;
+                        this.BeforeWorkloadFailure = null;
+                        if (hook is not null) await hook();
+                        XElement error = new("Error", new XElement("Code", this.WorkloadFailureCode ?? "Unknown"),
+                            new XElement("Message", "The request failed."));
+                        HttpResponseMessage failure = this.Response(this.WorkloadFailureStatus, error.ToString(), "application/xml");
+                        if (this.WorkloadFailureCode is not null) failure.Headers.Add("x-ms-error-code", this.WorkloadFailureCode);
+                        return failure;
+                    }
+                    if (uri.Host.Contains(".queue."))
+                    {
+                        return this.Response(HttpStatusCode.Created,
+                            $"<QueueMessagesList><QueueMessage><MessageId>id</MessageId><InsertionTime>{this.ServerTime:R}</InsertionTime><ExpirationTime>{this.ServerTime.AddDays(7):R}</ExpirationTime><PopReceipt>receipt</PopReceipt><TimeNextVisible>{this.ServerTime:R}</TimeNextVisible></QueueMessage></QueueMessagesList>",
+                            "application/xml");
+                    }
+                    return this.Response(uri.Host.Contains(".blob.") ? HttpStatusCode.Created : HttpStatusCode.NoContent);
+                }
+
                 Assert.AreEqual($"/TestHubMigrationCtrl(PartitionKey='',RowKey='{this.MigrationId:D}')", Uri.UnescapeDataString(uri.AbsolutePath));
                 if (request.Method == HttpMethod.Get)
                 {
+                    this.GateReads++;
                     if (this.FailReads) return this.Error(HttpStatusCode.ServiceUnavailable, "ServerBusy");
                     HttpResponseMessage response = this.Row is null ? this.Error(HttpStatusCode.NotFound, "ResourceNotFound")
                         : this.Response(HttpStatusCode.OK, this.Row.ToString());
