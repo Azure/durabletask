@@ -38,12 +38,12 @@ namespace DurableTask.AzureStorage.Http
                 this.manager.EnsureAccess();
                 message.CancellationToken.ThrowIfCancellationRequested();
                 message.Response.Dispose();
-                // Run authentication again with the refreshed credential. Retry only once.
+                // Retry this request once with the refreshed SAS.
                 ProcessNext(message, pipeline);
             }
         }
 
-        public async override ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+        public override async ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
         {
             await ProcessNextAsync(message, pipeline).ConfigureAwait(false);
             if (IsAuthenticationFailedResponse(message))
@@ -60,8 +60,7 @@ namespace DurableTask.AzureStorage.Http
         {
             Response response = message.Response;
 
-            // We intentionally keep our retry check relatively broad, which could mean that we retry unrelated errors,
-            // but we accept this cost because we only retry once anyway
+            // Refresh on any authentication failure, but retry only once.
             return response.Status == 403 &&
                 response.Headers.TryGetValue("x-ms-error-code", out string? code) && code == "AuthenticationFailed";
         }

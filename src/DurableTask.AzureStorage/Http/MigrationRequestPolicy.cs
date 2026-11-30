@@ -19,7 +19,7 @@ namespace DurableTask.AzureStorage.Http
     using Azure.Core.Pipeline;
     using DurableTask.AzureStorage.Storage;
 
-    // Installed only on SAS workload clients; runs again for every SDK retry, including paged reads and blob streams.
+    // Check source access before each request, including SDK retries.
     sealed class MigrationRequestPolicy : HttpPipelineSynchronousPolicy
     {
         readonly MigrationSasManager manager;
@@ -35,14 +35,14 @@ namespace DurableTask.AzureStorage.Http
         {
             this.manager.EnsureAccess();
             // SDK retries reuse the URI. Replace the parameter rather than appending duplicates.
-            var uri = new UriBuilder(message.Request.Uri.ToUri());
+            UriBuilder uri = new UriBuilder(message.Request.Uri.ToUri());
             string query = string.Join("&", uri.Query.TrimStart('?').Split('&')
                 .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
             uri.Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30";
             message.Request.Uri.Reset(uri.Uri);
             if (this.useDelegationVersion)
-            { 
-                message.Request.Headers.SetValue("x-ms-version", "2025-07-05");
+            {
+                message.Request.Headers.SetValue("x-ms-version", TableUserDelegationKey.ServiceVersion);
             }
         }
     }
