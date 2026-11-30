@@ -34,10 +34,14 @@ namespace DurableTask.AzureStorage.Http
         public override void OnSendingRequest(HttpMessage message)
         {
             this.manager.EnsureAccess();
-            // SDK retries reuse the URI. Replace the parameter rather than appending duplicates.
-            UriBuilder uri = new UriBuilder(message.Request.Uri.ToUri());
+
+            // SDK retries reuse the URI, so we must replace the timeout parameter rather than appending a new one each time
+            UriBuilder uri = new(message.Request.Uri.ToUri());
             string query = string.Join("&", uri.Query.TrimStart('?').Split('&')
                 .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
+
+            // Set a timeout of 30 seconds for all requests - the migration logic relies on this bound to ensure that no further writes
+            // can occur post-SAS-expiry after this timeout expires
             uri.Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30";
             message.Request.Uri.Reset(uri.Uri);
             if (this.useDelegationVersion)
