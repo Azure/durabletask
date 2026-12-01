@@ -48,7 +48,7 @@ namespace DurableTask.AzureStorage
         {
             try
             {
-                Response<TableEntity> response = await this.table.GetEntityAsync<TableEntity>(string.Empty, migrationId.ToString("D"), cancellationToken: cancellationToken);
+                Response<TableEntity> response = await this.table.GetEntityAsync<TableEntity>(string.Empty, migrationId.ToString("D"), cancellationToken: cancellationToken).ConfigureAwait(false);
                 TableEntity row = response.Value;
                 return new Gate
                 {
@@ -76,7 +76,7 @@ namespace DurableTask.AzureStorage
                     [MigrationEndingPropertyName] = gate.IsMigrationEnding,
                     [nameof(Gate.AccessExpiresAt)] = gate.AccessExpiresAt,
                 };
-                await this.table.UpdateEntityAsync(entity, gate.ETag, TableUpdateMode.Replace, cancellationToken);
+                await this.table.UpdateEntityAsync(entity, gate.ETag, TableUpdateMode.Replace, cancellationToken).ConfigureAwait(false);
                 return true;
             }
             // Another host may have updated the gate. The caller can retry with a fresh read.
