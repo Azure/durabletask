@@ -457,6 +457,40 @@ namespace DurableTask.AzureStorage.Tests
         }
 
         [DataTestMethod]
+        [DataRow("", "?timeout=30")]
+        [DataRow("?comp=list&sig=a%2Bb%3D", "?comp=list&sig=a%2Bb%3D&timeout=30")]
+        [DataRow("?comp=list&timeout=30&sig=a%2Bb%3D", "?comp=list&timeout=30&sig=a%2Bb%3D")]
+        [DataRow("?comp=list&timeout=60&sig=a%2Bb%3D", "?comp=list&sig=a%2Bb%3D&timeout=30")]
+        [DataRow("?timeout=30&comp=list&TIMEOUT=60&sig=a%2Bb%3D", "?comp=list&sig=a%2Bb%3D&timeout=30")]
+        [DataRow("?timeout=30&comp=list&timeout=30", "?comp=list&timeout=30")]
+        [DataRow("?TIMEOUT=30&comp=list", "?comp=list&timeout=30")]
+        public async Task Requests_TimeoutPreservesOtherParametersAndAvoidsRewritingCorrectValues(
+            string query,
+            string expectedQuery)
+        {
+            // 1. Prepare a request with the supplied timeout and other query parameters.
+            using StorageResponses storage = new();
+            MigrationSasManager manager = storage.CreateManager();
+            await manager.RefreshAsync(default);
+            using HttpMessage message = new(storage.CreateRequest(), new ResponseClassifier());
+            message.Request.Uri.Reset(new Uri("https://account.queue.core.windows.net/workload" + query));
+            MigrationRequestPolicy policy = new(manager, useDelegationVersion: true);
+
+            // 2. Keep a correct timeout in place, or replace it without changing the other parameters.
+            policy.OnSendingRequest(message);
+            Assert.AreEqual(expectedQuery, message.Request.Uri.ToUri().Query);
+            Assert.IsTrue(message.Request.Headers.TryGetValue("x-ms-version", out string? version));
+            Assert.AreEqual(TableUserDelegationKey.ServiceVersion, version);
+
+            // 3. A retry keeps the same query and still sets the required service version.
+            message.Request.Headers.SetValue("x-ms-version", "old-version");
+            policy.OnSendingRequest(message);
+            Assert.AreEqual(expectedQuery, message.Request.Uri.ToUri().Query);
+            Assert.IsTrue(message.Request.Headers.TryGetValue("x-ms-version", out version));
+            Assert.AreEqual(TableUserDelegationKey.ServiceVersion, version);
+        }
+
+        [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
         public async Task Requests_SdkRetryKeepsOneTimeoutAndRechecksDrain(bool ending)
@@ -478,7 +512,7 @@ namespace DurableTask.AzureStorage.Tests
                 };
             }
 
-            // 2. Each retry checks access and replaces the existing timeout.
+            // 2. Each retry checks access and keeps a single timeout.
             if (ending)
             {
                 await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(

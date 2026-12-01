@@ -35,15 +35,23 @@ namespace DurableTask.AzureStorage.Http
         {
             this.manager.EnsureAccess();
 
-            // SDK retries reuse the URI, so we must replace the timeout parameter rather than appending a new one each time
-            UriBuilder uri = new(message.Request.Uri.ToUri());
-            string query = string.Join("&", uri.Query.TrimStart('?').Split('&')
-                .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
+            // Migration relies on this 30-second request timeout after SAS expiry.
+            var uri = message.Request.Uri.ToUri();
+            string[] parts = uri.Query.TrimStart('?').Split('&');
+            string[] timeouts = parts.Where(part => part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)).ToArray();
 
-            // Set a timeout of 30 seconds for all requests - the migration logic relies on this bound to ensure that no further writes
-            // can occur post-SAS-expiry after this timeout expires
-            uri.Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30";
-            message.Request.Uri.Reset(uri.Uri);
+            // A single timeout=30 is already correct; retries can reuse this duration.
+            if (timeouts.Length != 1 || timeouts[0] != "timeout=30")
+            {
+                // Remove old timeout values, preserve other query parameters, and add exactly one timeout=30.
+                string query = string.Join("&", parts
+                    .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
+                UriBuilder updated = new(uri)
+                {
+                    Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30",
+                };
+                message.Request.Uri.Reset(updated.Uri);
+            }
             if (this.useDelegationVersion)
             {
                 message.Request.Headers.SetValue("x-ms-version", TableUserDelegationKey.ServiceVersion);
