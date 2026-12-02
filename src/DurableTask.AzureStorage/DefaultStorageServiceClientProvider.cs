@@ -51,7 +51,7 @@ namespace DurableTask.AzureStorage
             TClientOptions options = this.optionsFactory();
             if (ReferenceEquals(options, this.sharedOptions))
             {
-                throw new InvalidOperationException("Migration requires fresh client options. Use an options factory that returns a new options object on every call.");
+                throw new InvalidOperationException("Fresh client options are required. Use an options factory that returns a new options object on every call.");
             }
             return options;
         }
