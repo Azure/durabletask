@@ -33,9 +33,8 @@ namespace DurableTask.AzureStorage.Storage
         readonly TableServiceClient tableClient;
         readonly MigrationSasManager? migration;
         readonly bool isMigrationActive;
-        readonly object? initializationLock;
-        Task? migrationInitialization;
-        Task migrationRefreshStop = Task.CompletedTask;
+        readonly SemaphoreSlim? initializationLock;
+        volatile bool migrationInitialized;
         readonly QueueClientOptions? sasQueueOptions;
         readonly TableClientOptions? sasTableOptions;
         readonly BlobClientOptions? sasBlobOptions;
@@ -47,97 +46,64 @@ namespace DurableTask.AzureStorage.Storage
         public bool IsMigrationActive => this.isMigrationActive;
         public bool IsMigrationEnding => this.isMigrationActive && this.migration!.IsMigrationEnding;
 
-        public async Task InitializeMigrationAsync(bool refresh = false)
+        public async Task InitializeMigrationAsync(
+            bool refresh = false,
+            CancellationToken cancellationToken = default)
+        {
+            // If no migration is active, or if migration has already been initialized and no refresh is requested, return early.
+            if (!this.IsMigrationActive || (!refresh && this.migrationInitialized))
+            {
+                return;
+            }
+
+            await this.initializationLock!.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                // Another caller may have initialized while we waited.
+                if (refresh || !this.migrationInitialized)
+                {
+                    this.migrationInitialized = false;
+                    await this.migration!.RefreshAsync(cancellationToken).ConfigureAwait(false);
+                    _ = this.migration.StartRefreshLoop();
+                    this.migrationInitialized = true;
+                }
+            }
+            finally
+            {
+                this.initializationLock.Release();
+            }
+        }
+
+        public async Task StopMigrationTokenRefreshAsync()
         {
             if (!this.IsMigrationActive)
             {
                 return;
             }
 
-            Task initialization;
-            lock (this.initializationLock!)
-            {
-                if (this.migrationInitialization is null ||
-                    (refresh && this.migrationInitialization.Status == TaskStatus.RanToCompletion))
-                {
-                    Task stopping = this.migrationRefreshStop;
-                    // Run on the thread pool because synchronous SDK wrapper properties also call this method.
-                    this.migrationInitialization = Task.Run(async () =>
-                    {
-                        // Finish an earlier stop before starting a new renewal loop.
-                        await stopping.ConfigureAwait(false);
-                        await this.InitializeMigrationCoreAsync().ConfigureAwait(false);
-                    });
-                }
-                initialization = this.migrationInitialization;
-            }
-
+            // Finish initialization before stopping the loop it starts.
+            await this.initializationLock!.WaitAsync().ConfigureAwait(false);
             try
             {
-                await initialization.ConfigureAwait(false);
+                await this.migration!.StopRefreshing().ConfigureAwait(false);
             }
-            catch
+            finally
             {
-                lock (this.initializationLock!)
-                {
-                    // Do not clear a newer initialization started by another caller.
-                    if (ReferenceEquals(this.migrationInitialization, initialization))
-                    {
-                        this.migrationInitialization = null;
-                    }
-                }
-                throw;
+                this.initializationLock.Release();
             }
         }
 
-        public Task StopMigrationTokenRefreshAsync()
-        {
-            if (!this.IsMigrationActive)
-            {
-                return Task.CompletedTask;
-            }
-
-            lock (this.initializationLock!)
-            {
-                Task initialization = this.migrationInitialization ?? Task.CompletedTask;
-                Task stopping = this.migrationRefreshStop;
-                return this.migrationRefreshStop = Task.Run(async () =>
-                {
-                    // Keep repeated stops in order before allowing a restart.
-                    await stopping.ConfigureAwait(false);
-
-                    // Wait for initialization or restart before stopping the loop it creates.
-                    try
-                    {
-                        await initialization.ConfigureAwait(false);
-                    }
-                    catch
-                    {
-                        // The initialization caller handles the failure; stopping must still finish.
-                    }
-                    await this.migration!.StopRefreshing().ConfigureAwait(false);
-                });
-            }
-        }
-
-        async Task InitializeMigrationCoreAsync()
-        {
-            await this.migration!.RefreshAsync(CancellationToken.None).ConfigureAwait(false);
-            _ = this.migration!.StartRefreshLoop();
-        }
-
-        public void EnsureAccess()
+        public async Task EnsureAccessAsync(CancellationToken cancellationToken)
         {
             if (this.isMigrationActive)
             {
-                this.InitializeMigrationAsync().GetAwaiter().GetResult();
+                await this.InitializeMigrationAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
                 this.migration!.EnsureAccess();
             }
         }
 
         public void ThrowIfMigrationResourceDeletion()
         {
-            this.EnsureAccess();
             if (this.isMigrationActive)
             {
                 throw new OrchestrationServiceUnavailableException("Task hub resource deletion is not supported during migration.");
@@ -146,7 +112,6 @@ namespace DurableTask.AzureStorage.Storage
 
         public QueueClient GetQueueClient(QueueClient original)
         {
-            this.EnsureAccess();
             return !this.isMigrationActive ? original : this.sasQueues!.GetOrAdd(
                 original.Name,
                 name => new QueueClient(original.Uri, this.migration!.GetCredential('q', name), this.sasQueueOptions));
@@ -154,7 +119,6 @@ namespace DurableTask.AzureStorage.Storage
 
         public TableClient GetTableClient(TableClient original)
         {
-            this.EnsureAccess();
             return !this.isMigrationActive ? original : this.sasTables!.GetOrAdd(
                 original.Name,
                 name => new TableClient(original.Uri, this.migration!.GetCredential('t', name), this.sasTableOptions));
@@ -162,7 +126,6 @@ namespace DurableTask.AzureStorage.Storage
 
         public BlobContainerClient GetBlobContainerClient(BlobContainerClient original)
         {
-            this.EnsureAccess();
             return !this.isMigrationActive ? original : this.sasContainers!.GetOrAdd(
                 original.Name,
                 name => new BlobContainerClient(original.Uri, this.migration!.GetCredential('b', name), this.sasBlobOptions));
@@ -170,7 +133,6 @@ namespace DurableTask.AzureStorage.Storage
 
         public BlockBlobClient GetBlockBlobClient(BlockBlobClient original)
         {
-            this.EnsureAccess();
             return !this.isMigrationActive ? original : this.GetBlobContainerClient(
                 this.blobClient.GetBlobContainerClient(original.BlobContainerName)).GetBlockBlobClient(original.Name);
         }
@@ -242,7 +204,7 @@ namespace DurableTask.AzureStorage.Storage
 
             if (migrationId.HasValue)
             {
-                this.initializationLock = new object();
+                this.initializationLock = new SemaphoreSlim(1, 1);
                 this.sasQueues = new ConcurrentDictionary<string, QueueClient>();
                 this.sasTables = new ConcurrentDictionary<string, TableClient>();
                 this.sasContainers = new ConcurrentDictionary<string, BlobContainerClient>();

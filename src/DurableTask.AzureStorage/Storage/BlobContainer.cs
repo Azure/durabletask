@@ -29,11 +29,6 @@ namespace DurableTask.AzureStorage.Storage
         readonly AzureStorageClient azureStorageClient;
         readonly string containerName;
         readonly BlobContainerClient originalBlobContainerClient;
-        BlobContainerClient? cachedBlobContainerClient;
-
-        // During migration we use a blob container client that relies on short-lived SAS tokens
-        BlobContainerClient blobContainerClient => Volatile.Read(ref this.cachedBlobContainerClient)
-            ?? LazyInitializer.EnsureInitialized(ref this.cachedBlobContainerClient, () => this.azureStorageClient.GetBlobContainerClient(this.originalBlobContainerClient))!;
 
         public BlobContainer(AzureStorageClient azureStorageClient, BlobServiceClient blobServiceClient, string name)
         {
@@ -52,7 +47,7 @@ namespace DurableTask.AzureStorage.Storage
         public async Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             // TODO: Any encryption scope?
             // If we received null, then the response must have been a 409 (Conflict) and the container must already exist
             Response<BlobContainerInfo> response = await this.originalBlobContainerClient.CreateIfNotExistsAsync(PublicAccessType.None, cancellationToken: cancellationToken).DecorateFailure();
@@ -61,8 +56,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
         {
-            // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            // Checking existence only reads data, so migration credentials are not needed.
             return await this.originalBlobContainerClient.ExistsAsync(cancellationToken).DecorateFailure();
         }
 
@@ -75,14 +69,18 @@ namespace DurableTask.AzureStorage.Storage
                 conditions = new BlobRequestConditions { LeaseId = appLeaseId };
             }
 
-            return await this.blobContainerClient.DeleteIfExistsAsync(conditions, cancellationToken).DecorateFailure();
+            return await this.originalBlobContainerClient.DeleteIfExistsAsync(conditions, cancellationToken).DecorateFailure();
         }
 
         public AsyncPageable<Blob> ListBlobsAsync(string? prefix = null, CancellationToken cancellationToken = default)
         {
             // GetBlobsAsync will return directories if hierarchical namespace (HNS) is enabled,
-            // so we must filter them out by checking for a special piece of metadata called "hdi_isfolder"
-            return this.blobContainerClient
+            // so we must filter them out by checking for a special piece of metadata called "hdi_isfolder".
+
+            // During migration, we can still use the original credentials to perform reads (but not writes).
+            // Using them here avoids wrapping lazy pages to initialize SAS.
+            // Other async reads, such as blob downloads, can await that initialization directly.
+            return this.originalBlobContainerClient
                 .GetBlobsAsync(BlobTraits.Metadata, BlobStates.None, prefix, cancellationToken)
                 .DecorateFailure()
                 .TransformPages(p => p.Values
@@ -93,7 +91,7 @@ namespace DurableTask.AzureStorage.Storage
         public async Task<string> AcquireLeaseAsync(TimeSpan leaseInterval, string leaseId, CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             BlobLease lease = await this.originalBlobContainerClient
                 .GetBlobLeaseClient(leaseId)
                 .AcquireAsync(leaseInterval, cancellationToken: cancellationToken)
@@ -105,7 +103,7 @@ namespace DurableTask.AzureStorage.Storage
         public async Task<string> ChangeLeaseAsync(string proposedLeaseId, string currentLeaseId, CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             BlobLease lease = await this.originalBlobContainerClient
                 .GetBlobLeaseClient(currentLeaseId)
                 .ChangeAsync(proposedLeaseId, cancellationToken: cancellationToken)
@@ -114,11 +112,11 @@ namespace DurableTask.AzureStorage.Storage
             return lease.LeaseId;
         }
 
-        public Task RenewLeaseAsync(string leaseId, CancellationToken cancellationToken = default)
+        public async Task RenewLeaseAsync(string leaseId, CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
-            return this.originalBlobContainerClient
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
+            await this.originalBlobContainerClient
                 .GetBlobLeaseClient(leaseId)
                 .RenewAsync(cancellationToken: cancellationToken)
                 .DecorateFailure();

@@ -54,7 +54,7 @@ namespace DurableTask.AzureStorage.Storage
         public async Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             // If we received null, then the response must have been a 409 (Conflict) and the table must already exist
             Response<TableItem> response = await this.originalTableClient.CreateIfNotExistsAsync(cancellationToken).DecorateFailure();
             return response != null;
@@ -70,8 +70,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
         {
-            // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            // Checking existence only reads data, so migration credentials are not needed.
             // TODO: Re-evaluate the use of an "Exists" method as it was intentional omitted from the client API
             List<TableItem> tables = await this.tableServiceClient
                 .QueryAsync(filter: $"TableName eq '{this.Name}'", cancellationToken: cancellationToken)
@@ -89,18 +88,21 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task ReplaceEntityAsync<T>(T tableEntity, ETag ifMatch, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             await this.tableClient.UpdateEntityAsync(tableEntity, ifMatch, TableUpdateMode.Replace, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
         }
 
         public async Task DeleteEntityAsync<T>(T tableEntity, ETag ifMatch = default, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             await this.tableClient.DeleteEntityAsync(tableEntity.PartitionKey, tableEntity.RowKey, ifMatch, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
         }
 
         public async Task<Response> InsertEntityAsync<T>(T tableEntity, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             Response result = await this.tableClient.AddEntityAsync(tableEntity, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
             return result;
@@ -108,6 +110,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<Response> MergeEntityAsync<T>(T tableEntity, ETag ifMatch, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             Response result = await this.tableClient.UpdateEntityAsync(tableEntity, ifMatch, TableUpdateMode.Merge, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
             return result;
@@ -115,12 +118,14 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task InsertOrMergeEntityAsync<T>(T tableEntity, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             await this.tableClient.UpsertEntityAsync(tableEntity, TableUpdateMode.Merge, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
         }
 
         public async Task InsertOrReplaceEntityAsync<T>(T tableEntity, CancellationToken cancellationToken = default) where T : ITableEntity
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             await this.tableClient.UpsertEntityAsync(tableEntity, TableUpdateMode.Replace, cancellationToken).DecorateFailure();
             this.stats.TableEntitiesWritten.Increment();
         }
@@ -232,6 +237,7 @@ namespace DurableTask.AzureStorage.Storage
             List<TableTransactionAction> batch,
             CancellationToken cancellationToken)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             var responses = new List<Response>();
             var stopwatch = Stopwatch.StartNew();
             int requestCount = 0;
@@ -309,6 +315,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<TableTransactionResults> ExecuteBatchAsync(IEnumerable<TableTransactionAction> batchOperation, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             var stopwatch = new Stopwatch();
 
             Response<IReadOnlyList<Response>> response = await this.tableClient.SubmitTransactionAsync(batchOperation, cancellationToken).DecorateFailure();
@@ -327,8 +334,11 @@ namespace DurableTask.AzureStorage.Storage
             IEnumerable<string>? select = null,
             CancellationToken cancellationToken = default) where T : class, ITableEntity, new()
         {
+            // During migration, we can still use the original credentials to perform reads (but not writes).
+            // Using them here avoids wrapping lazy pages to initialize SAS.
+            // Other async reads, such as blob downloads, can await that initialization directly.
             return new TableQueryResponse<T>(
-                this.tableClient.QueryAsync<T>(filter, maxPerPage, select, cancellationToken).DecorateFailure(),
+                this.originalTableClient.QueryAsync<T>(filter, maxPerPage, select, cancellationToken).DecorateFailure(),
                 this.stats);
         }
     }

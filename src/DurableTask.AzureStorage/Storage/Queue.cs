@@ -46,12 +46,14 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<int> GetApproximateMessagesCountAsync(CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             QueueProperties properties = await this.queueClient.GetPropertiesAsync(cancellationToken).DecorateFailure();
             return properties.ApproximateMessagesCount;
         }
 
         public async Task AddMessageAsync(string message, TimeSpan? visibilityDelay, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
             await this.queueClient
                 .SendMessageAsync(
@@ -66,6 +68,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<UpdateReceipt> UpdateMessageAsync(QueueMessage queueMessage, TimeSpan visibilityTimeout, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
             UpdateReceipt receipt = await this.queueClient
                 .UpdateMessageAsync(
@@ -81,6 +84,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task DeleteMessageAsync(QueueMessage queueMessage, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
             await this.queueClient
                 .DeleteMessageAsync(
@@ -94,6 +98,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<QueueMessage?> GetMessageAsync(TimeSpan visibilityTimeout, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             QueueMessage message = await this.queueClient.ReceiveMessageAsync(visibilityTimeout, cancellationToken).DecorateFailure();
 
             if (message == null)
@@ -107,13 +112,14 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
         {
-            return await this.queueClient.ExistsAsync(cancellationToken).DecorateFailure();
+            // Checking existence only reads data, so migration credentials are not needed.
+            return await this.originalQueueClient.ExistsAsync(cancellationToken).DecorateFailure();
         }
 
         public async Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
         {
             // This management call needs the original credentials and an explicit access check.
-            this.azureStorageClient.EnsureAccess();
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             // If we received null, then the response must have been a 409 (Conflict) and the queue must already exist
             Response response = await this.originalQueueClient.CreateIfNotExistsAsync(cancellationToken: cancellationToken).DecorateFailure();
             return response != null;
@@ -127,6 +133,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<IReadOnlyCollection<QueueMessage>> GetMessagesAsync(int batchSize, TimeSpan visibilityTimeout, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             QueueMessage[] messages = await this.queueClient.ReceiveMessagesAsync(batchSize, visibilityTimeout, cancellationToken).DecorateFailure();
             this.stats.MessagesRead.Increment(messages.Length);
             return messages;
@@ -134,6 +141,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<IReadOnlyCollection<PeekedMessage>> PeekMessagesAsync(int batchSize, CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             PeekedMessage[] messages = await this.queueClient.PeekMessagesAsync(batchSize, cancellationToken).DecorateFailure();
             this.stats.MessagesRead.Increment(messages.Length);
             return messages;
@@ -141,6 +149,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public async Task<PeekedMessage?> PeekMessageAsync(CancellationToken cancellationToken = default)
         {
+            await this.azureStorageClient.EnsureAccessAsync(cancellationToken).ConfigureAwait(false);
             return await this.queueClient.PeekMessageAsync(cancellationToken).DecorateFailure();
         }
     }
