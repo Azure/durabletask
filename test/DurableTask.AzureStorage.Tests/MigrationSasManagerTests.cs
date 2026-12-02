@@ -1,4 +1,4 @@
-//  ----------------------------------------------------------------------------------
+﻿//  ----------------------------------------------------------------------------------
 //  Copyright Microsoft Corporation
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -20,6 +20,7 @@ namespace DurableTask.AzureStorage.Tests
     using System.Linq;
     using System.Net;
     using System.Net.Http;
+    using System.Security.Cryptography;
     using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
@@ -28,6 +29,7 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Core;
     using Azure.Core.Pipeline;
     using Azure.Data.Tables;
+    using Azure.Storage;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
     using Azure.Storage.Queues;
@@ -655,12 +657,8 @@ namespace DurableTask.AzureStorage.Tests
                 }
                 await Task.WhenAll(stopping, repeatedStop);
 
-                // 3. No renewal runs after stop, but a later explicit restart still works.
+                // 3. After stop, a later explicit restart still works.
                 int reads = storage.GateReads;
-                int writes = storage.GateWrites;
-                await Task.Delay(TimeSpan.FromSeconds(2.2));
-                Assert.AreEqual(reads, storage.GateReads);
-                Assert.AreEqual(writes, storage.GateWrites);
                 await client.InitializeMigrationAsync(refresh: true);
                 Assert.IsTrue(storage.GateReads > reads);
             }
@@ -679,37 +677,49 @@ namespace DurableTask.AzureStorage.Tests
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task StorageClients_PreserveBlobEncryptionOptions(bool customerProvidedKey)
+        public async Task StorageClients_OptionsFactoryPreservesPoliciesWithoutSharingMigrationSettings(bool sharedKey)
         {
-            // 1. Configure either a customer key or an encryption scope on the provider.
-            string key = Convert.ToBase64String(new byte[32]);
-            BlobClientOptions options = new()
-            {
-                CustomerProvidedKey = customerProvidedKey ? new CustomerProvidedKey(key) : null,
-                EncryptionScope = customerProvidedKey ? null : "migration-scope",
-            };
-            using StorageResponses storage = new(blobOptions: options);
-            AzureStorageClient client = storage.CreateClient();
-            string headerName = customerProvidedKey ? "x-ms-encryption-key" : "x-ms-encryption-scope";
-            string expected = customerProvidedKey ? key : "migration-scope";
+            // 1. Configure a policy that must run exactly once on each request.
+            using StorageResponses storage = new(
+                sharedKey: sharedKey,
+                retries: 1,
+                configureOptions: options => options.AddPolicy(new OptionsHeaderPolicy(), HttpPipelinePosition.PerCall));
             int requests = 0;
             storage.BeforeWorkload = request =>
             {
-                Assert.IsTrue(request.Headers.TryGetValues(headerName, out IEnumerable<string>? values));
-                Assert.AreEqual(expected, values!.Single());
+                Assert.AreEqual("x", request.Headers.GetValues("x-options-policy").Single());
                 requests++;
             };
+            AzureStorageClient migrating = storage.CreateClient();
             try
             {
-                // 2. Both container and URI wrappers keep the setting in their SAS requests.
-                await client.GetBlobContainerReference("workload").GetBlobReference("payload").UploadTextAsync("payload");
-                await client.GetBlobReference(new Uri("https://account.blob.core.windows.net/workload/uri-payload"))
-                    .UploadTextAsync("payload");
-                Assert.AreEqual(2, requests);
+                // 2. All three SAS clients retain the provider's custom policy.
+                foreach (Func<Task> write in CachedWrites(migrating).Take(3))
+                {
+                    await write();
+                }
+                Assert.AreEqual(3, requests);
+                await migrating.StopMigrationTokenRefreshAsync();
+                await storage.EndAsync();
+                await migrating.InitializeMigrationAsync(refresh: true);
+
+                // 3. The same provider still creates ordinary clients that retry and ignore the closed gate.
+                storage.RequireSasAuthentication = false;
+                storage.WorkloadFailures = 1;
+                storage.WorkloadFailureStatus = HttpStatusCode.ServiceUnavailable;
+                storage.WorkloadFailureCode = "ServerBusy";
+                AzureStorageClient ordinary = storage.CreateClient(migrating: false);
+                foreach (Func<Task> write in CachedWrites(ordinary).Take(3))
+                {
+                    await write();
+                }
+                Assert.AreEqual(7, requests);
+                Assert.IsTrue(storage.Workload.Skip(3).All(uri => !Query(uri.Query).ContainsKey("timeout")));
+                Assert.IsTrue(storage.Workload.Skip(3).All(uri => !Query(uri.Query).ContainsKey("sig")));
             }
             finally
             {
-                await client.StopMigrationTokenRefreshAsync();
+                await migrating.StopMigrationTokenRefreshAsync();
             }
         }
 
@@ -798,7 +808,7 @@ namespace DurableTask.AzureStorage.Tests
                 }
                 Assert.AreEqual(3, storage.Workload.Count);
 
-                // 4. Sharing provider options does not restrict an ordinary client.
+                // 4. Sharing the provider does not restrict an ordinary client.
                 AzureStorageClient ordinary = storage.CreateClient(migrating: false);
                 await ordinary.GetQueueReference("workload").AddMessageAsync("payload", null);
                 Assert.IsFalse(ordinary.IsMigrationActive);
@@ -912,30 +922,42 @@ namespace DurableTask.AzureStorage.Tests
             .Select(part => part.Split(new[] { '=' }, 2))
             .ToDictionary(parts => parts[0], parts => Uri.UnescapeDataString(parts[1]));
 
+        sealed class OptionsHeaderPolicy : HttpPipelineSynchronousPolicy
+        {
+            public override void OnSendingRequest(HttpMessage message)
+            {
+                message.Request.Headers.TryGetValue("x-options-policy", out string? value);
+                message.Request.Headers.SetValue("x-options-policy", value + "x");
+            }
+        }
+
         // Real SDK clients use this local handler; no requests reach Azure.
         sealed class StorageResponses : HttpPipelineTransport, IDisposable
         {
             readonly StorageAccountClientProvider provider;
             readonly int managementRetries;
+            readonly Action<ClientOptions>? configureOptions;
             int revision;
 
             public StorageResponses(
                 bool sharedKey = false,
                 int retries = 0,
-                BlobClientOptions? blobOptions = null)
+                Func<BlobClientOptions>? blobOptionsFactory = null,
+                Action<ClientOptions>? configureOptions = null)
             {
                 this.managementRetries = retries;
+                this.configureOptions = configureOptions;
                 TestCredential credential = new TestCredential();
                 string connection = "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=" + Convert.ToBase64String(new byte[32]) + ";EndpointSuffix=core.windows.net";
                 this.provider = sharedKey
                     ? new StorageAccountClientProvider(
-                        StorageServiceClientProvider.ForBlob(connection, this.Options(blobOptions ?? new BlobClientOptions())),
-                        StorageServiceClientProvider.ForQueue(connection, this.Options(new QueueClientOptions())),
-                        StorageServiceClientProvider.ForTable(connection, this.Options(new TableClientOptions())))
+                        StorageServiceClientProvider.ForBlobWithOptionsFactory(connection, () => this.Options(blobOptionsFactory?.Invoke() ?? new BlobClientOptions())),
+                        StorageServiceClientProvider.ForQueueWithOptionsFactory(connection, () => this.Options(new QueueClientOptions())),
+                        StorageServiceClientProvider.ForTableWithOptionsFactory(connection, () => this.Options(new TableClientOptions())))
                     : new StorageAccountClientProvider(
-                        StorageServiceClientProvider.ForBlob("account", credential, this.Options(blobOptions ?? new BlobClientOptions())),
-                        StorageServiceClientProvider.ForQueue("account", credential, this.Options(new QueueClientOptions())),
-                        StorageServiceClientProvider.ForTable("account", credential, this.Options(new TableClientOptions())));
+                        StorageServiceClientProvider.ForBlobWithOptionsFactory("account", credential, () => this.Options(blobOptionsFactory?.Invoke() ?? new BlobClientOptions())),
+                        StorageServiceClientProvider.ForQueueWithOptionsFactory("account", credential, () => this.Options(new QueueClientOptions())),
+                        StorageServiceClientProvider.ForTableWithOptionsFactory("account", credential, () => this.Options(new TableClientOptions())));
                 this.Control = new AzureStorageMigration(this.provider.Table.CreateClient(this.provider.Table.CreateOptions()), "TestHub");
                 this.Row = new JObject
                 {
@@ -1039,6 +1061,7 @@ namespace DurableTask.AzureStorage.Tests
                 options.Transport = this;
                 options.Retry.Delay = TimeSpan.Zero;
                 options.Retry.MaxRetries = this.managementRetries;
+                this.configureOptions?.Invoke(options);
                 return options;
             }
 

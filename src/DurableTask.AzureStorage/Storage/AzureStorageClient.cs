@@ -259,32 +259,17 @@ namespace DurableTask.AzureStorage.Storage
                 // Retry authentication failures once with a refreshed SAS.
                 MigrationSasRetryPolicy sasRetry = new(this.migration);
 
-                // Keep migration policies off options shared with other clients.
-                this.sasQueueOptions = CopyTransportOptions(
-                    queueManagementOptions!,
-                    new QueueClientOptions
-                    {
-                        Audience = queueManagementOptions!.Audience,
-                        GeoRedundantSecondaryUri = queueManagementOptions.GeoRedundantSecondaryUri,
-                    });
+                // Get fresh provider options before adding migration policies.
+                this.sasQueueOptions = CreateMigrationOptions(settings.StorageAccountClientProvider.Queue, queueManagementOptions!);
                 this.sasQueueOptions.AddPolicy(sasRetry, HttpPipelinePosition.PerCall);
                 ConfigureQueueClientPolicies(this.sasQueueOptions);
                 this.sasQueueOptions.AddPolicy(new MigrationRequestPolicy(this.migration, useDelegationVersion: true), HttpPipelinePosition.PerRetry);
-                this.sasTableOptions = CopyTransportOptions(
-                    tableManagementOptions!,
-                    new TableClientOptions { Audience = tableManagementOptions!.Audience });
+                TrackingServiceClientProvider trackingProvider = settings.TrackingServiceClientProvider ?? settings.StorageAccountClientProvider;
+                this.sasTableOptions = CreateMigrationOptions(trackingProvider.Table, tableManagementOptions!);
                 this.sasTableOptions.AddPolicy(sasRetry, HttpPipelinePosition.PerCall);
                 ConfigureClientPolicies(this.sasTableOptions);
                 this.sasTableOptions.AddPolicy(new MigrationRequestPolicy(this.migration, useDelegationVersion: true), HttpPipelinePosition.PerRetry);
-                this.sasBlobOptions = CopyTransportOptions(
-                    blobManagementOptions!,
-                    new BlobClientOptions
-                    {
-                        Audience = blobManagementOptions!.Audience,
-                        GeoRedundantSecondaryUri = blobManagementOptions.GeoRedundantSecondaryUri,
-                        CustomerProvidedKey = blobManagementOptions.CustomerProvidedKey,
-                        EncryptionScope = blobManagementOptions.EncryptionScope,
-                    });
+                this.sasBlobOptions = CreateMigrationOptions(trackingProvider.Blob, blobManagementOptions!);
                 this.sasBlobOptions.AddPolicy(sasRetry, HttpPipelinePosition.PerCall);
                 ConfigureClientPolicies(this.sasBlobOptions);
                 this.sasBlobOptions.AddPolicy(new MigrationRequestPolicy(this.migration), HttpPipelinePosition.PerRetry);
@@ -414,23 +399,25 @@ namespace DurableTask.AzureStorage.Storage
             return storageProvider.CreateClient(options);
         }
 
-        static TOptions CopyTransportOptions<TOptions>(ClientOptions source, TOptions destination) where TOptions : ClientOptions
+        static TOptions CreateMigrationOptions<TClient, TOptions>(
+            IStorageServiceClientProvider<TClient, TOptions> provider,
+            TOptions managementOptions)
+            where TOptions : ClientOptions
         {
-            destination.Transport = source.Transport;
-            destination.Retry.Mode = source.Retry.Mode;
-            destination.Retry.Delay = source.Retry.Delay;
-            destination.Retry.MaxDelay = source.Retry.MaxDelay;
+            TOptions options = provider.CreateFreshOptions();
+            if (ReferenceEquals(options, managementOptions))
+            {
+                throw new InvalidOperationException("Migration requires fresh client options. Use an options factory that returns a new options object on every call.");
+            }
 
-            // Limit request duration during migration by disabling SDK retries.
-            // This is necessary so that we can maintain strict bounds on how long a request can take.
+            // Disable distributed tracing by default to reduce the noise in the traces.
+            options.Diagnostics.IsDistributedTracingEnabled = false;
+
+            // Disable SDK retries so that migration can rely on a strict deadline per request.
             // Authentication failures still get one refresh and retry.
-            destination.Retry.MaxRetries = 0;
-            destination.Retry.NetworkTimeout = source.Retry.NetworkTimeout;
-            destination.Diagnostics.ApplicationId = source.Diagnostics.ApplicationId;
-            destination.Diagnostics.IsLoggingEnabled = source.Diagnostics.IsLoggingEnabled;
-            destination.Diagnostics.IsLoggingContentEnabled = source.Diagnostics.IsLoggingContentEnabled;
-            destination.Diagnostics.IsDistributedTracingEnabled = source.Diagnostics.IsDistributedTracingEnabled;
-            return destination;
+            options.RetryPolicy = null;
+            options.Retry.MaxRetries = 0;
+            return options;
         }
     }
 }
