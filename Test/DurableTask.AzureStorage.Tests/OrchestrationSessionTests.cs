@@ -20,18 +20,131 @@ namespace DurableTask.AzureStorage.Tests
     using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
+    using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Monitoring;
+    using DurableTask.AzureStorage.Storage;
     using DurableTask.AzureStorage.Tracking;
+    using DurableTask.Core;
+    using DurableTask.Core.History;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Moq;
 
     /// <summary>
-    /// Tests for shutdown cancellation behavior with extended sessions.
+    /// Tests for orchestration sessions and start-message filtering.
     /// </summary>
     [TestClass]
     public class OrchestrationSessionTests
     {
+        [DataTestMethod]
+        [DataRow(7)]
+        [DataRow(null)]
+        public async Task ExecutionStarted_PurgedExecutionIsDiscardedAndRecreationWaitsForPending(int? staleGeneration)
+        {
+            // 1. Keep the purged execution ID and generation, as the source tombstone does.
+            const string instanceId = "purged-instance";
+            AzureStorageOrchestrationServiceSettings settings = new()
+            {
+                StorageAccountClientProvider = new StorageAccountClientProvider("UseDevelopmentStorage=true"),
+                UseInstanceTableEtag = true,
+            };
+            AzureStorageClient storage = new(settings);
+            MessageManager messages = new(settings, storage, "purged-largemessages");
+            Mock<ControlQueue> queue = new(
+                MockBehavior.Strict,
+                storage,
+                "purged-control-00",
+                messages);
+            queue.Setup(value => value.Dispose()).CallBase();
+            using ControlQueue control = queue.Object;
+            InstanceStatus source = new(new OrchestrationState
+            {
+                OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceId, ExecutionId = "old" },
+                OrchestrationStatus = (OrchestrationStatus)(-1),
+                Generation = 7,
+            });
+            Mock<ITrackingStore> tracking = new(MockBehavior.Strict);
+            tracking.Setup(store => store.FetchInstanceStatusAsync(
+                It.IsAny<IEnumerable<string>>(),
+                It.IsAny<CancellationToken>())).Returns(() => ReadStatusAsync());
+            using OrchestrationSessionManager manager = new(
+                "testaccount",
+                settings,
+                storage.Stats,
+                tracking.Object);
+            MethodInfo filter = typeof(OrchestrationSessionManager).GetMethod(
+                "DedupeExecutionStartedMessagesAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(filter);
+            MessageData stale = CreateStart("old", staleGeneration);
+            MessageData recreate = CreateStart("new", 8);
+            TaskCompletionSource<bool> deleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> deferred = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.Setup(value => value.DeleteMessageAsync(stale, null))
+                .Callback(() => { deleted.TrySetResult(true); })
+                .Returns(Task.CompletedTask);
+            queue.Setup(value => value.AbandonMessageAsync(recreate, It.IsAny<string>(), null))
+                .Callback(() => { deferred.TrySetResult(true); })
+                .Returns(Task.CompletedTask);
+
+            // 2. The old start is discarded even when its generation is missing.
+            Assert.AreEqual(0, (await FilterAsync(stale)).Count());
+            Assert.AreSame(deleted.Task, await Task.WhenAny(deleted.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+
+            // 3. A new execution waits until its Pending row replaces the tombstone.
+            Assert.AreEqual(0, (await FilterAsync(recreate)).Count());
+            Assert.AreSame(deferred.Task, await Task.WhenAny(deferred.Task, Task.Delay(TimeSpan.FromSeconds(5))));
+
+            // 4. The same new start is admitted after the instance row is written.
+            source.State.OrchestrationInstance.ExecutionId = "new";
+            source.State.OrchestrationStatus = OrchestrationStatus.Pending;
+            source.State.Generation = 8;
+            Assert.AreSame(recreate, (await FilterAsync(recreate)).Single());
+            Assert.AreSame(source, recreate.MessageMetadata);
+            queue.Verify(value => value.DeleteMessageAsync(stale, null), Times.Once);
+            queue.Verify(value => value.AbandonMessageAsync(recreate, It.IsAny<string>(), null), Times.Once);
+            queue.VerifyNoOtherCalls();
+
+            Task<IEnumerable<MessageData>> FilterAsync(MessageData message) =>
+                (Task<IEnumerable<MessageData>>)filter.Invoke(
+                    manager,
+                    new object[] { control, new[] { message }, Guid.NewGuid(), CancellationToken.None });
+
+            async IAsyncEnumerable<InstanceStatus> ReadStatusAsync()
+            {
+                await Task.Yield();
+                yield return source;
+            }
+
+            MessageData CreateStart(string executionId, int? generation)
+            {
+                OrchestrationInstance instance = new()
+                {
+                    InstanceId = instanceId,
+                    ExecutionId = executionId,
+                };
+                TaskMessage taskMessage = new()
+                {
+                    OrchestrationInstance = instance,
+                    Event = new ExecutionStartedEvent(-1, null)
+                    {
+                        Name = "Test",
+                        OrchestrationInstance = instance,
+                        Generation = generation,
+                    },
+                };
+                return new MessageData(
+                    taskMessage,
+                    Guid.NewGuid(),
+                    "purged-control-00",
+                    orchestrationEpisode: null,
+                    sender: new OrchestrationInstance { InstanceId = "client" })
+                {
+                    OriginalQueueMessage = QueuesModelFactory.QueueMessage(executionId, "receipt", "{}", 1),
+                };
+            }
+        }
+
         /// <summary>
         /// Verifies that <see cref="AsyncAutoResetEvent.WaitAsync(TimeSpan, CancellationToken)"/>
         /// exits immediately when the cancellation token is cancelled.
