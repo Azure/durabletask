@@ -29,6 +29,7 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Core.Pipeline;
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
+    using Azure.Storage.Blobs.Models;
     using Azure.Storage.Queues;
     using DurableTask.AzureStorage.Http;
     using DurableTask.AzureStorage.Storage;
@@ -586,7 +587,7 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.IsTrue(storage.Expiry > firstExpiry);
                 Assert.IsTrue(storage.Workload.All(uri => DateTimeOffset.Parse(Query(uri.Query)["se"]) == storage.Expiry));
 
-                // 3. Cached wrappers stop before sending after the client observes drain.
+                // 3. Cached wrappers stop before sending after the client observes migration ending.
                 await storage.EndAsync();
                 await client.InitializeMigrationAsync(refresh: true);
                 int sent = storage.Workload.Count;
@@ -597,6 +598,114 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.AreEqual(sent, storage.Workload.Count);
                 Assert.IsTrue(client.IsMigrationEnding);
                 Assert.AreEqual(1, ending);
+            }
+            finally
+            {
+                await client.StopMigrationTokenRefreshAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        [DataRow(true, true)]
+        [Timeout(15000)]
+        public async Task StorageClients_StopWaitsForInitializationOrRestart(bool restart, bool failRefresh)
+        {
+            using StorageResponses storage = new();
+            AzureStorageClient client = storage.CreateClient();
+            if (restart)
+            {
+                await client.InitializeMigrationAsync();
+                await client.StopMigrationTokenRefreshAsync();
+                storage.ServerTime = storage.Expiry.AddSeconds(1);
+            }
+
+            // 1. Hold initialization or restart inside a storage read.
+            TaskCompletionSource<bool> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<bool> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            storage.AfterRead = async _ =>
+            {
+                started.SetResult(true);
+                await release.Task;
+                if (failRefresh)
+                {
+                    throw new InvalidOperationException("Initialization failed.");
+                }
+            };
+            Task initialization = client.InitializeMigrationAsync(refresh: restart);
+            try
+            {
+                await started.Task;
+
+                // 2. Stop waits even when the renewal loop has not started yet.
+                Task stopping = client.StopMigrationTokenRefreshAsync();
+                Task repeatedStop = client.StopMigrationTokenRefreshAsync();
+                Assert.IsFalse(stopping.IsCompleted);
+                Assert.IsFalse(repeatedStop.IsCompleted);
+                release.SetResult(true);
+                if (failRefresh)
+                {
+                    await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => initialization);
+                }
+                else
+                {
+                    await initialization;
+                }
+                await Task.WhenAll(stopping, repeatedStop);
+
+                // 3. No renewal runs after stop, but a later explicit restart still works.
+                int reads = storage.GateReads;
+                int writes = storage.GateWrites;
+                await Task.Delay(TimeSpan.FromSeconds(2.2));
+                Assert.AreEqual(reads, storage.GateReads);
+                Assert.AreEqual(writes, storage.GateWrites);
+                await client.InitializeMigrationAsync(refresh: true);
+                Assert.IsTrue(storage.GateReads > reads);
+            }
+            finally
+            {
+                release.TrySetResult(true);
+                try
+                {
+                    await initialization;
+                }
+                catch (InvalidOperationException) when (failRefresh) { }
+                await client.StopMigrationTokenRefreshAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task StorageClients_PreserveBlobEncryptionOptions(bool customerProvidedKey)
+        {
+            // 1. Configure either a customer key or an encryption scope on the provider.
+            string key = Convert.ToBase64String(new byte[32]);
+            BlobClientOptions options = new()
+            {
+                CustomerProvidedKey = customerProvidedKey ? new CustomerProvidedKey(key) : null,
+                EncryptionScope = customerProvidedKey ? null : "migration-scope",
+            };
+            using StorageResponses storage = new(blobOptions: options);
+            AzureStorageClient client = storage.CreateClient();
+            string headerName = customerProvidedKey ? "x-ms-encryption-key" : "x-ms-encryption-scope";
+            string expected = customerProvidedKey ? key : "migration-scope";
+            int requests = 0;
+            storage.BeforeWorkload = request =>
+            {
+                Assert.IsTrue(request.Headers.TryGetValues(headerName, out IEnumerable<string>? values));
+                Assert.AreEqual(expected, values!.Single());
+                requests++;
+            };
+            try
+            {
+                // 2. Both container and URI wrappers keep the setting in their SAS requests.
+                await client.GetBlobContainerReference("workload").GetBlobReference("payload").UploadTextAsync("payload");
+                await client.GetBlobReference(new Uri("https://account.blob.core.windows.net/workload/uri-payload"))
+                    .UploadTextAsync("payload");
+                Assert.AreEqual(2, requests);
             }
             finally
             {
@@ -680,7 +789,7 @@ namespace DurableTask.AzureStorage.Tests
                 }
                 Assert.AreEqual(3, storage.Workload.Count);
 
-                // 3. Management calls also stop after the client observes drain.
+                // 3. Management calls also stop after the client observes migration ending.
                 await storage.EndAsync();
                 await client.InitializeMigrationAsync(refresh: true);
                 foreach (Func<Task> create in creates)
@@ -810,18 +919,21 @@ namespace DurableTask.AzureStorage.Tests
             readonly int managementRetries;
             int revision;
 
-            public StorageResponses(bool sharedKey = false, int retries = 0)
+            public StorageResponses(
+                bool sharedKey = false,
+                int retries = 0,
+                BlobClientOptions? blobOptions = null)
             {
                 this.managementRetries = retries;
                 TestCredential credential = new TestCredential();
                 string connection = "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=" + Convert.ToBase64String(new byte[32]) + ";EndpointSuffix=core.windows.net";
                 this.provider = sharedKey
                     ? new StorageAccountClientProvider(
-                        StorageServiceClientProvider.ForBlob(connection, this.Options(new BlobClientOptions())),
+                        StorageServiceClientProvider.ForBlob(connection, this.Options(blobOptions ?? new BlobClientOptions())),
                         StorageServiceClientProvider.ForQueue(connection, this.Options(new QueueClientOptions())),
                         StorageServiceClientProvider.ForTable(connection, this.Options(new TableClientOptions())))
                     : new StorageAccountClientProvider(
-                        StorageServiceClientProvider.ForBlob("account", credential, this.Options(new BlobClientOptions())),
+                        StorageServiceClientProvider.ForBlob("account", credential, this.Options(blobOptions ?? new BlobClientOptions())),
                         StorageServiceClientProvider.ForQueue("account", credential, this.Options(new QueueClientOptions())),
                         StorageServiceClientProvider.ForTable("account", credential, this.Options(new TableClientOptions())));
                 this.Control = new AzureStorageMigration(this.provider.Table.CreateClient(this.provider.Table.CreateOptions()), "TestHub");
@@ -849,6 +961,7 @@ namespace DurableTask.AzureStorage.Tests
             public HttpStatusCode WorkloadFailureStatus { get; set; } = HttpStatusCode.Forbidden;
             public string? WorkloadFailureCode { get; set; } = "AuthenticationFailed";
             public Func<Task>? BeforeWorkloadFailure { get; set; }
+            public Action<HttpRequestMessage>? BeforeWorkload { get; set; }
             public bool RequireSasAuthentication { get; set; } = true;
             public List<string?> WorkloadAuthorizations { get; } = new();
             public List<Uri> Workload { get; } = new();
@@ -953,6 +1066,7 @@ namespace DurableTask.AzureStorage.Tests
 
                 if (!uri.AbsolutePath.StartsWith("/TestHubMigrationCtrl", StringComparison.Ordinal))
                 {
+                    this.BeforeWorkload?.Invoke(request);
                     this.Workload.Add(uri);
                     this.WorkloadBodies.Add(request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync());
                     this.WorkloadVersions.Add(request.Headers.GetValues("x-ms-version").Single());

@@ -28,6 +28,8 @@ namespace DurableTask.AzureStorage.Storage
         readonly AzureStorageClient azureStorageClient;
         readonly BlockBlobClient originalBlockBlobClient;
         BlockBlobClient? cachedBlockBlobClient;
+
+        // During migration we use a blob client that relies on short-lived SAS tokens
         BlockBlobClient blockBlobClient => Volatile.Read(ref this.cachedBlockBlobClient)
             ?? LazyInitializer.EnsureInitialized(ref this.cachedBlockBlobClient, () => this.azureStorageClient.GetBlockBlobClient(this.originalBlockBlobClient))!;
 

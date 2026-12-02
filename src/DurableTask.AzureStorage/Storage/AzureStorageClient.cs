@@ -35,6 +35,7 @@ namespace DurableTask.AzureStorage.Storage
         readonly bool isMigrationActive;
         readonly object? initializationLock;
         Task? migrationInitialization;
+        Task migrationRefreshStop = Task.CompletedTask;
         readonly QueueClientOptions? sasQueueOptions;
         readonly TableClientOptions? sasTableOptions;
         readonly BlobClientOptions? sasBlobOptions;
@@ -52,15 +53,25 @@ namespace DurableTask.AzureStorage.Storage
             {
                 return;
             }
+
             Task initialization;
-            bool refreshCachedInitialization;
             lock (this.initializationLock!)
             {
-                // New or in-progress initialization already refreshes credentials and starts the loop.
-                refreshCachedInitialization = refresh && this.migrationInitialization?.Status == TaskStatus.RanToCompletion;
-                // Run on the thread pool because synchronous SDK wrapper properties also call this method.
-                initialization = this.migrationInitialization ??= Task.Run(this.InitializeMigrationCoreAsync);
+                if (this.migrationInitialization is null ||
+                    (refresh && this.migrationInitialization.Status == TaskStatus.RanToCompletion))
+                {
+                    Task stopping = this.migrationRefreshStop;
+                    // Run on the thread pool because synchronous SDK wrapper properties also call this method.
+                    this.migrationInitialization = Task.Run(async () =>
+                    {
+                        // Finish an earlier stop before starting a new renewal loop.
+                        await stopping.ConfigureAwait(false);
+                        await this.InitializeMigrationCoreAsync().ConfigureAwait(false);
+                    });
+                }
+                initialization = this.migrationInitialization;
             }
+
             try
             {
                 await initialization.ConfigureAwait(false);
@@ -77,16 +88,36 @@ namespace DurableTask.AzureStorage.Storage
                 }
                 throw;
             }
-            if (refreshCachedInitialization)
-            {
-                // A completed initialization may belong to a stopped service; refresh and restart its loop.
-                await this.InitializeMigrationCoreAsync();
-            }
         }
 
         public Task StopMigrationTokenRefreshAsync()
         {
-            return this.migration?.StopRefreshing() ?? Task.CompletedTask;
+            if (!this.IsMigrationActive)
+            {
+                return Task.CompletedTask;
+            }
+
+            lock (this.initializationLock!)
+            {
+                Task initialization = this.migrationInitialization ?? Task.CompletedTask;
+                Task stopping = this.migrationRefreshStop;
+                return this.migrationRefreshStop = Task.Run(async () =>
+                {
+                    // Keep repeated stops in order before allowing a restart.
+                    await stopping.ConfigureAwait(false);
+
+                    // Wait for initialization or restart before stopping the loop it creates.
+                    try
+                    {
+                        await initialization.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // The initialization caller handles the failure; stopping must still finish.
+                    }
+                    await this.migration!.StopRefreshing().ConfigureAwait(false);
+                });
+            }
         }
 
         async Task InitializeMigrationCoreAsync()
@@ -188,7 +219,6 @@ namespace DurableTask.AzureStorage.Storage
                     options =>
                     {
                         tableManagementOptions = options;
-                        options.Diagnostics.IsLoggingContentEnabled = false;
                         ConfigureClientPolicies(options);
                     });
             }
@@ -206,7 +236,6 @@ namespace DurableTask.AzureStorage.Storage
                     options =>
                     {
                         tableManagementOptions = options;
-                        options.Diagnostics.IsLoggingContentEnabled = false;
                         ConfigureClientPolicies(options);
                     });
             }
@@ -228,7 +257,7 @@ namespace DurableTask.AzureStorage.Storage
                     () => this.MigrationEnding?.Invoke());
 
                 // Retry authentication failures once with a refreshed SAS.
-                MigrationSasRetryPolicy sasRetry = new MigrationSasRetryPolicy(this.migration);
+                MigrationSasRetryPolicy sasRetry = new(this.migration);
 
                 // Keep migration policies off options shared with other clients.
                 this.sasQueueOptions = CopyTransportOptions(
@@ -253,6 +282,8 @@ namespace DurableTask.AzureStorage.Storage
                     {
                         Audience = blobManagementOptions!.Audience,
                         GeoRedundantSecondaryUri = blobManagementOptions.GeoRedundantSecondaryUri,
+                        CustomerProvidedKey = blobManagementOptions.CustomerProvidedKey,
+                        EncryptionScope = blobManagementOptions.EncryptionScope,
                     });
                 this.sasBlobOptions.AddPolicy(sasRetry, HttpPipelinePosition.PerCall);
                 ConfigureClientPolicies(this.sasBlobOptions);
@@ -391,13 +422,14 @@ namespace DurableTask.AzureStorage.Storage
             destination.Retry.MaxDelay = source.Retry.MaxDelay;
 
             // Limit request duration during migration by disabling SDK retries.
+            // This is necessary so that we can maintain strict bounds on how long a request can take.
             // Authentication failures still get one refresh and retry.
             destination.Retry.MaxRetries = 0;
             destination.Retry.NetworkTimeout = source.Retry.NetworkTimeout;
             destination.Diagnostics.ApplicationId = source.Diagnostics.ApplicationId;
             destination.Diagnostics.IsLoggingEnabled = source.Diagnostics.IsLoggingEnabled;
             destination.Diagnostics.IsLoggingContentEnabled = source.Diagnostics.IsLoggingContentEnabled;
-            destination.Diagnostics.IsDistributedTracingEnabled = false;
+            destination.Diagnostics.IsDistributedTracingEnabled = source.Diagnostics.IsDistributedTracingEnabled;
             return destination;
         }
     }
