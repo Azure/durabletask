@@ -32,13 +32,8 @@ namespace DurableTask.AzureStorage.Http
         public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
         {
             ProcessNext(message, pipeline);
-            if (IsAuthenticationFailedResponse(message))
+            if (this.TryPrepareRetryAsync(message).GetAwaiter().GetResult())
             {
-                this.manager.RefreshAsync(message.CancellationToken).GetAwaiter().GetResult();
-                this.manager.EnsureAccess();
-                message.CancellationToken.ThrowIfCancellationRequested();
-                message.Response.Dispose();
-                // Retry this request once with the refreshed SAS.
                 ProcessNext(message, pipeline);
             }
         }
@@ -46,23 +41,27 @@ namespace DurableTask.AzureStorage.Http
         public override async ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
         {
             await ProcessNextAsync(message, pipeline).ConfigureAwait(false);
-            if (IsAuthenticationFailedResponse(message))
+            if (await this.TryPrepareRetryAsync(message).ConfigureAwait(false))
             {
-                await this.manager.RefreshAsync(message.CancellationToken).ConfigureAwait(false);
-                this.manager.EnsureAccess();
-                message.CancellationToken.ThrowIfCancellationRequested();
-                message.Response.Dispose();
                 await ProcessNextAsync(message, pipeline).ConfigureAwait(false);
             }
         }
 
-        static bool IsAuthenticationFailedResponse(HttpMessage message)
+        async ValueTask<bool> TryPrepareRetryAsync(HttpMessage message)
         {
             Response response = message.Response;
+            if (response.Status != 403 ||
+                !response.Headers.TryGetValue("x-ms-error-code", out string? code) || code != "AuthenticationFailed")
+            {
+                return false;
+            }
 
-            // Refresh on any authentication failure, but retry only once.
-            return response.Status == 403 &&
-                response.Headers.TryGetValue("x-ms-error-code", out string? code) && code == "AuthenticationFailed";
+            // Refresh the SAS before the caller retries this request once.
+            await this.manager.RefreshAsync(message.CancellationToken).ConfigureAwait(false);
+            this.manager.EnsureAccess();
+            message.CancellationToken.ThrowIfCancellationRequested();
+            response.Dispose();
+            return true;
         }
     }
 }

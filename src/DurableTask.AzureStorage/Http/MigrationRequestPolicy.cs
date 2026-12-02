@@ -34,12 +34,24 @@ namespace DurableTask.AzureStorage.Http
         public override void OnSendingRequest(HttpMessage message)
         {
             this.manager.EnsureAccess();
-            // SDK retries reuse the URI. Replace the parameter rather than appending duplicates.
-            UriBuilder uri = new UriBuilder(message.Request.Uri.ToUri());
-            string query = string.Join("&", uri.Query.TrimStart('?').Split('&')
-                .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
-            uri.Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30";
-            message.Request.Uri.Reset(uri.Uri);
+
+            // Migration relies on this 30-second request timeout after SAS expiry.
+            var uri = message.Request.Uri.ToUri();
+            string[] parts = uri.Query.TrimStart('?').Split('&');
+            string[] timeouts = parts.Where(part => part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)).ToArray();
+
+            // A single timeout=30 is already correct; retries can reuse this duration.
+            if (timeouts.Length != 1 || timeouts[0] != "timeout=30")
+            {
+                // Remove old timeout values, preserve other query parameters, and add exactly one timeout=30.
+                string query = string.Join("&", parts
+                    .Where(part => part.Length > 0 && !part.StartsWith("timeout=", StringComparison.OrdinalIgnoreCase)));
+                UriBuilder updated = new(uri)
+                {
+                    Query = query.Length == 0 ? "timeout=30" : query + "&timeout=30",
+                };
+                message.Request.Uri.Reset(updated.Uri);
+            }
             if (this.useDelegationVersion)
             {
                 message.Request.Headers.SetValue("x-ms-version", TableUserDelegationKey.ServiceVersion);
