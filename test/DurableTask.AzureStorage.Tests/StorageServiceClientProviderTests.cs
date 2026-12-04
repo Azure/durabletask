@@ -156,7 +156,7 @@ namespace DurableTask.AzureStorage.Tests
             _ = new AzureStorageClient(settings);
 
             // 2. Migration requires fresh options instead of adding policies to the shared object.
-            InvalidOperationException error = Assert.ThrowsException<InvalidOperationException>(() => new AzureStorageClient(settings, Guid.NewGuid()));
+            InvalidOperationException error = Assert.ThrowsException<InvalidOperationException>(() => AzureStorageClient.Create(settings, Guid.NewGuid()));
             StringAssert.Contains(error.Message, "options factory");
             Assert.AreEqual(7, options.Retry.MaxRetries);
         }

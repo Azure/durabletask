@@ -560,7 +560,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task StorageClients_CachedWrappersRenewAndStopAfterDrain(bool sharedKey)
         {
             using StorageResponses storage = new(sharedKey);
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             Func<Task>[] writes = CachedWrites(client);
             int ending = 0;
             client.MigrationEnding += () => ending++;
@@ -616,7 +616,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task StorageClients_StopWaitsForInitializationOrRestart(bool restart, bool failRefresh)
         {
             using StorageResponses storage = new();
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             if (restart)
             {
                 await client.InitializeMigrationAsync();
@@ -690,7 +690,7 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.AreEqual("x", request.Headers.GetValues("x-options-policy").Single());
                 requests++;
             };
-            AzureStorageClient migrating = storage.CreateClient();
+            MigratingAzureStorageClient migrating = storage.CreateMigratingClient();
             try
             {
                 // 2. All three SAS clients retain the provider's custom policy.
@@ -708,12 +708,18 @@ namespace DurableTask.AzureStorage.Tests
                 storage.WorkloadFailures = 1;
                 storage.WorkloadFailureStatus = HttpStatusCode.ServiceUnavailable;
                 storage.WorkloadFailureCode = "ServerBusy";
+                int gateReads = storage.GateReads;
+                int keyRequests = storage.KeyRequests;
+                storage.FailReads = true;
+                storage.FailKeys = true;
                 AzureStorageClient ordinary = storage.CreateClient(migrating: false);
                 foreach (Func<Task> write in CachedWrites(ordinary).Take(3))
                 {
                     await write();
                 }
                 Assert.AreEqual(7, requests);
+                Assert.AreEqual(gateReads, storage.GateReads);
+                Assert.AreEqual(keyRequests, storage.KeyRequests);
                 Assert.IsTrue(storage.Workload.Skip(3).All(uri => !Query(uri.Query).ContainsKey("timeout")));
                 Assert.IsTrue(storage.Workload.Skip(3).All(uri => !Query(uri.Query).ContainsKey("sig")));
             }
@@ -726,10 +732,62 @@ namespace DurableTask.AzureStorage.Tests
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
+        public async Task StorageClients_BatchDeleteFallbackUsesMigrationAccess(bool ending)
+        {
+            // 1. Force a batch delete to fall back to individual deletes.
+            using StorageResponses storage = new()
+            {
+                WorkloadFailures = 1,
+                WorkloadFailureStatus = HttpStatusCode.NotFound,
+                WorkloadFailureCode = "ResourceNotFound",
+            };
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
+            Table table = client.GetTableReference("Workload");
+            TableEntity[] entities =
+            {
+                new("partition", "first"),
+                new("partition", "second"),
+            };
+            try
+            {
+                if (ending)
+                {
+                    storage.BeforeWorkloadFailure = async () =>
+                    {
+                        await storage.EndAsync();
+                        await client.InitializeMigrationAsync(refresh: true);
+                    };
+                }
+
+                // 2. Fallback deletes use SAS and stop if migration has ended.
+                if (ending)
+                {
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                        () => table.DeleteBatchParallelAsync(entities));
+                    Assert.AreEqual(1, storage.Workload.Count);
+                }
+                else
+                {
+                    TableTransactionResults result = await table.DeleteBatchParallelAsync(entities);
+                    Assert.AreEqual(2, result.Responses.Count);
+                    Assert.AreEqual(3, storage.Workload.Count);
+                }
+
+                Assert.IsTrue(storage.Workload.All(uri => Query(uri.Query).ContainsKey("sig")));
+            }
+            finally
+            {
+                await client.StopMigrationTokenRefreshAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
         public async Task StorageClients_FailedInitializationCanBeRetried(bool missingGate)
         {
             using StorageResponses storage = new();
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             JObject gate = storage.Row!;
             storage.Row = missingGate ? null : gate;
             storage.FailKeys = !missingGate;
@@ -763,7 +821,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task StorageClients_ManagementUsesOriginalCredentialsAndBlocksResourceDeletion()
         {
             using StorageResponses storage = new() { RequireSasAuthentication = false };
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             Queue queue = client.GetQueueReference("workload");
             Table table = client.GetTableReference("Workload");
             BlobContainer container = client.GetBlobContainerReference("workload");
@@ -811,7 +869,7 @@ namespace DurableTask.AzureStorage.Tests
                 // 4. Sharing the provider does not restrict an ordinary client.
                 AzureStorageClient ordinary = storage.CreateClient(migrating: false);
                 await ordinary.GetQueueReference("workload").AddMessageAsync("payload", null);
-                Assert.IsFalse(ordinary.IsMigrationActive);
+                Assert.AreEqual(typeof(AzureStorageClient), ordinary.GetType());
                 Assert.IsFalse(Query(storage.Workload.Last().Query).ContainsKey("timeout"));
                 Assert.IsNotNull(storage.WorkloadAuthorizations.Last());
             }
@@ -854,7 +912,10 @@ namespace DurableTask.AzureStorage.Tests
             }
             finally
             {
-                await client.StopMigrationTokenRefreshAsync();
+                if (client is MigratingAzureStorageClient migratingClient)
+                {
+                    await migratingClient.StopMigrationTokenRefreshAsync();
+                }
             }
         }
 
@@ -865,7 +926,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task StorageClients_AuthenticationRetryUsesRenewedCredentials(int service)
         {
             using StorageResponses storage = new();
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             try
             {
                 // 1. Expire the SAS after the wrapper sends its first request.
@@ -905,7 +966,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             // 1. Hold the first operation in a gate or key read.
             using StorageResponses storage = new();
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             TaskCompletionSource<bool> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
             async Task block(CancellationToken token)
             {
@@ -976,7 +1037,7 @@ namespace DurableTask.AzureStorage.Tests
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task StorageClients_ReadsUseOriginalCredentialsWithoutInitialization(bool sharedKey)
+        public async Task StorageClients_PagingAndResourceChecksUseOriginalCredentials(bool sharedKey)
         {
             // 1. Make migration initialization fail if any read attempts it.
             using StorageResponses storage = new(sharedKey: sharedKey)
@@ -985,10 +1046,10 @@ namespace DurableTask.AzureStorage.Tests
                 FailKeys = true,
                 RequireSasAuthentication = false,
             };
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             try
             {
-                // 2. Queries, listings, and existence checks still work.
+                // 2. Paging and table/container existence checks still work.
                 TableQueryResults<TableEntity> rows = await client.GetTableReference("Workload")
                     .ExecuteQueryAsync<TableEntity>().GetResultsAsync();
                 Assert.AreEqual(0, rows.Entities.Count);
@@ -998,13 +1059,11 @@ namespace DurableTask.AzureStorage.Tests
                     Assert.IsFalse(await blobs.MoveNextAsync());
                 }
 
-                Assert.IsFalse(await client.GetQueueReference("workload").ExistsAsync());
                 Assert.IsFalse(await client.GetTableReference("Workload").ExistsAsync());
                 Assert.IsFalse(await client.GetBlobContainerReference("workload").ExistsAsync());
-                Assert.IsFalse(await client.GetBlobContainerReference("workload").GetBlobReference("payload").ExistsAsync());
 
-                // 3. All reads use the original credentials without reading the migration gate or keys.
-                Assert.AreEqual(6, storage.Workload.Count);
+                // 3. These reads do not need the migration gate or keys.
+                Assert.AreEqual(4, storage.Workload.Count);
                 Assert.AreEqual(0, storage.GateReads);
                 Assert.AreEqual(0, storage.GateWrites);
                 Assert.AreEqual(0, storage.KeyRequests);
@@ -1023,13 +1082,58 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task StorageClients_BlobAndQueueExistenceUseMigrationCredentials(bool sharedKey)
+        {
+            using StorageResponses storage = new(sharedKey);
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
+            Queue queue = client.GetQueueReference("workload");
+            Blob blob = client.GetBlobContainerReference("workload").GetBlobReference("payload");
+            Func<Task<bool>>[] checks =
+            {
+                () => queue.ExistsAsync(),
+                () => blob.ExistsAsync(),
+            };
+            try
+            {
+                // 1. Existence checks initialize migration and use its SAS.
+                foreach (Func<Task<bool>> check in checks)
+                {
+                    Assert.IsFalse(await check());
+                }
+                await client.StopMigrationTokenRefreshAsync();
+                Assert.AreEqual(2, storage.Workload.Count);
+                Assert.AreEqual(sharedKey ? 0 : 3, storage.KeyRequests);
+                foreach (Uri request in storage.Workload)
+                {
+                    Assert.IsTrue(Query(request.Query).ContainsKey("sig"));
+                    Assert.AreEqual("30", Query(request.Query)["timeout"]);
+                }
+
+                // 2. The same wrappers stop sending when migration ends.
+                await storage.EndAsync();
+                await client.InitializeMigrationAsync(refresh: true);
+                foreach (Func<Task<bool>> check in checks)
+                {
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => check());
+                }
+                Assert.AreEqual(2, storage.Workload.Count);
+            }
+            finally
+            {
+                await client.StopMigrationTokenRefreshAsync();
+            }
+        }
+
         [TestMethod]
         [Timeout(10000)]
         public async Task StorageClients_CanceledWaiterDoesNotCancelInitialization()
         {
             // 1. Hold the first caller in initialization.
             using StorageResponses storage = new();
-            AzureStorageClient client = storage.CreateClient();
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
             TaskCompletionSource<bool> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
             TaskCompletionSource<bool> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
             storage.AfterRead = async _ => { started.SetResult(true); await release.Task; };
@@ -1170,7 +1274,9 @@ namespace DurableTask.AzureStorage.Tests
             public Func<CancellationToken, Task>? BeforeKey { get; set; }
             public AzureStorageMigration Control { get; }
 
-            public AzureStorageClient CreateClient(bool migrating = true) => new(
+            public MigratingAzureStorageClient CreateMigratingClient() => (MigratingAzureStorageClient)this.CreateClient(migrating: true);
+
+            public AzureStorageClient CreateClient(bool migrating = false) => AzureStorageClient.Create(
                 new AzureStorageOrchestrationServiceSettings { TaskHubName = "TestHub", StorageAccountClientProvider = this.provider },
                 migrating ? this.MigrationId : null);
 
