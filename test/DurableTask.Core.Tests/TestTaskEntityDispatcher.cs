@@ -405,19 +405,19 @@ namespace DurableTask.Core.Tests
             bool expectContinuation)
         {
             // 1. A lock and a later call are already queued behind another owner.
-            SchedulerState scheduler = new SchedulerState
+            SchedulerState scheduler = new()
             {
                 EntityState = "existing-state",
                 LockedBy = "previous-owner",
             };
-            RequestMessage lockRequest = new RequestMessage
+            RequestMessage lockRequest = new()
             {
                 Id = Guid.NewGuid(),
                 ParentInstanceId = "owner",
                 LockSet = new[] { new EntityId("testentity", "test-key") },
             };
             scheduler.Enqueue(lockRequest);
-            RequestMessage operation = new RequestMessage
+            RequestMessage operation = new()
             {
                 Id = Guid.NewGuid(),
                 Operation = "queued",
@@ -428,9 +428,9 @@ namespace DurableTask.Core.Tests
                 scheduler.Enqueue(operation);
             }
 
-            using CapturingOrchestrationService service = new CapturingOrchestrationService();
+            using CapturingOrchestrationService service = new();
             int workerCalls = 0;
-            DispatchMiddlewarePipeline pipeline = new DispatchMiddlewarePipeline();
+            DispatchMiddlewarePipeline pipeline = new();
             pipeline.Add((context, next) =>
             {
                 EntityBatchRequest request = context.GetProperty<EntityBatchRequest>();
@@ -441,12 +441,12 @@ namespace DurableTask.Core.Tests
                 context.SetProperty(new EntityBatchResult
                 {
                     EntityState = "updated-state",
-                    Results = new List<OperationResult> { new OperationResult { Result = "done" } },
+                    Results = new List<OperationResult> { new() { Result = "done" } },
                     Actions = new List<OperationAction>(),
                 });
                 return Task.CompletedTask;
             });
-            TaskEntityDispatcher dispatcher = new TaskEntityDispatcher(
+            TaskEntityDispatcher dispatcher = new(
                 service,
                 new NameVersionObjectManager<TaskEntity>(),
                 pipeline,
@@ -455,7 +455,7 @@ namespace DurableTask.Core.Tests
                 null);
             OrchestrationRuntimeState runtimeState = CreateEntityRuntimeState();
             runtimeState.ExecutionStartedEvent.Input = JsonConvert.SerializeObject(scheduler);
-            TaskOrchestrationWorkItem workItem = new TaskOrchestrationWorkItem
+            TaskOrchestrationWorkItem workItem = new()
             {
                 InstanceId = runtimeState.OrchestrationInstance.InstanceId,
                 OrchestrationRuntimeState = runtimeState,
@@ -495,6 +495,124 @@ namespace DurableTask.Core.Tests
                 Assert.AreEqual(operation.Id.ToString(), responseEvent.Name);
                 Assert.AreEqual("done", JsonConvert.DeserializeObject<ResponseMessage>(responseEvent.Input).Result);
             }
+        }
+
+        [DataTestMethod]
+        [DataRow(1)]
+        [DataRow(2)]
+        public async Task LockRequest_PromotesQueuedOwnerCallsUntilRelease(int operationCount)
+        {
+            // 1. Other callers' signals sit ahead of the new owner's calls.
+            SchedulerState scheduler = new()
+            {
+                EntityState = "existing-state",
+                LockedBy = "previous-owner",
+            };
+            RequestMessage lockRequest = new()
+            {
+                Id = Guid.NewGuid(),
+                ParentInstanceId = "owner",
+                LockSet = new[] { new EntityId("testentity", "test-key") },
+            };
+            scheduler.Enqueue(lockRequest);
+            RequestMessage[] ownerCalls = new RequestMessage[operationCount];
+            RequestMessage[] otherSignals = new RequestMessage[operationCount];
+            for (int index = 0; index < operationCount; index++)
+            {
+                otherSignals[index] = new RequestMessage
+                {
+                    Id = Guid.NewGuid(),
+                    Operation = $"signal-{index}",
+                    IsSignal = true,
+                    ParentInstanceId = $"other-{index}",
+                };
+                ownerCalls[index] = new RequestMessage
+                {
+                    Id = Guid.NewGuid(),
+                    Operation = $"call-{index}",
+                    ParentInstanceId = "owner",
+                };
+                scheduler.Enqueue(otherSignals[index]);
+                scheduler.Enqueue(ownerCalls[index]);
+            }
+
+            using CapturingOrchestrationService service = new();
+            int workerCalls = 0;
+            DispatchMiddlewarePipeline pipeline = new();
+            pipeline.Add((context, next) =>
+            {
+                EntityBatchRequest request = context.GetProperty<EntityBatchRequest>();
+                workerCalls++;
+                CollectionAssert.AreEqual(
+                    (workerCalls == 1 ? ownerCalls : otherSignals).Select(message => message.Id).ToArray(),
+                    request.Operations.Select(operation => operation.Id).ToArray());
+                Assert.AreEqual(workerCalls == 1 ? "existing-state" : "updated-state", request.EntityState);
+                context.SetProperty(new EntityBatchResult
+                {
+                    EntityState = "updated-state",
+                    Results = request.Operations.Select(operation => new OperationResult { Result = "done" }).ToList(),
+                    Actions = new List<OperationAction>(),
+                });
+                return Task.CompletedTask;
+            });
+            TaskEntityDispatcher dispatcher = new(
+                service,
+                new NameVersionObjectManager<TaskEntity>(),
+                pipeline,
+                new LogHelper(null),
+                ErrorPropagationMode.UseFailureDetails,
+                null);
+            OrchestrationRuntimeState runtimeState = CreateEntityRuntimeState();
+            runtimeState.ExecutionStartedEvent.Input = JsonConvert.SerializeObject(scheduler);
+            TaskOrchestrationWorkItem workItem = new()
+            {
+                InstanceId = runtimeState.OrchestrationInstance.InstanceId,
+                OrchestrationRuntimeState = runtimeState,
+                LockedUntilUtc = DateTime.MaxValue,
+                NewMessages = new[] { EntityMessage(new ReleaseMessage { ParentInstanceId = "previous-owner" }) },
+            };
+
+            // 2. Granting the lock moves its owner's calls first and sends a continuation.
+            await ProcessEntitySessionAsync(dispatcher, workItem);
+            Assert.AreEqual(0, workerCalls);
+            TaskMessage[] continuations = service.Messages.Where(message =>
+                ((EventRaisedEvent)message.Event).Name == EntityMessageEventNames.ContinueMessageEventName).ToArray();
+            Assert.AreEqual(1, continuations.Length);
+            Assert.AreEqual(workItem.InstanceId, continuations[0].OrchestrationInstance.InstanceId);
+            SchedulerState saved = JsonConvert.DeserializeObject<SchedulerState>(service.State.Input);
+            Assert.AreEqual("owner", saved.LockedBy);
+            CollectionAssert.AreEqual(
+                ownerCalls.Concat(otherSignals).Select(message => message.Id).ToArray(),
+                saved.Queue.Select(message => message.Id).ToArray());
+
+            // 3. The owner gets its results; the other signals stay queued in order.
+            workItem.NewMessages = continuations;
+            await ProcessEntitySessionAsync(dispatcher, workItem);
+            Assert.AreEqual(1, workerCalls);
+            saved = JsonConvert.DeserializeObject<SchedulerState>(service.State.Input);
+            Assert.AreEqual("owner", saved.LockedBy);
+            CollectionAssert.AreEqual(
+                otherSignals.Select(message => message.Id).ToArray(),
+                saved.Queue.Select(message => message.Id).ToArray());
+            Assert.AreEqual(operationCount, service.Messages.Count);
+            for (int index = 0; index < operationCount; index++)
+            {
+                TaskMessage response = service.Messages[index];
+                Assert.AreEqual("owner", response.OrchestrationInstance.InstanceId);
+                EventRaisedEvent responseEvent = (EventRaisedEvent)response.Event;
+                Assert.AreEqual(ownerCalls[index].Id.ToString(), responseEvent.Name);
+                Assert.AreEqual("done", JsonConvert.DeserializeObject<ResponseMessage>(responseEvent.Input).Result);
+            }
+
+            // 4. Releasing the lock lets the other callers' signals run in order.
+            workItem.NewMessages = new[] { EntityUnlock() };
+            await ProcessEntitySessionAsync(dispatcher, workItem);
+            Assert.AreEqual(2, workerCalls);
+            saved = JsonConvert.DeserializeObject<SchedulerState>(service.State.Input);
+            Assert.IsNull(saved.LockedBy);
+            Assert.IsNull(saved.Queue);
+            Assert.AreEqual("updated-state", saved.EntityState);
+            Assert.AreEqual(0, service.Messages.Count);
         }
 
         [TestMethod]
