@@ -48,11 +48,19 @@ namespace DurableTask.Core.Tests
             TaskHubWorker started = await worker.StartAsync(cts.Token);
             Assert.AreSame(worker, started);
 
-            OrchestrationInstance instance = await client.CreateOrchestrationInstanceAsync(typeof(SimplestGreetingsOrchestration), null);
-            OrchestrationState state = await client.WaitForOrchestrationAsync(instance, Timeout);
-            Assert.AreEqual(OrchestrationStatus.Completed, state.OrchestrationStatus);
+            try
+            {
+                OrchestrationInstance instance = await client.CreateOrchestrationInstanceAsync(typeof(SimplestGreetingsOrchestration), null);
+                OrchestrationState state = await client.WaitForOrchestrationAsync(instance, Timeout);
+                Assert.AreEqual(OrchestrationStatus.Completed, state.OrchestrationStatus);
 
-            await worker.StopAsync(cts.Token);
+                await worker.StopAsync(cts.Token);
+            }
+            finally
+            {
+                // Stops the worker when the wait or an assertion above failed; a no-op once it has stopped.
+                await worker.StopAsync(true);
+            }
 
             // A stopped worker can be started again, which shows the stop took effect.
             await worker.StartAsync();
