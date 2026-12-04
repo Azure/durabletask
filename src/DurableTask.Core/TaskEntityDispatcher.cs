@@ -344,6 +344,11 @@ namespace DurableTask.Core
                     if (workToDoNow.LockRequest != null)
                     {
                         this.ProcessLockRequest(effects, schedulerState, workToDoNow.LockRequest);
+                        if (schedulerState.MayDequeue())
+                        {
+                            // The new lock owner may already have a call waiting in the queue.
+                            workToDoNow.ToBeContinued(schedulerState);
+                        }
                     }
 
                     if (workToDoNow.ToBeRescheduled != null)

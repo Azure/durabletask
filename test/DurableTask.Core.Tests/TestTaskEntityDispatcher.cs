@@ -396,6 +396,107 @@ namespace DurableTask.Core.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow("owner", true)]
+        [DataRow("other-owner", false)]
+        [DataRow(null, false)]
+        public async Task LockRequest_ContinuesOnlyEligibleQueuedOperations(
+            string queuedCaller,
+            bool expectContinuation)
+        {
+            // 1. A lock and a later call are already queued behind another owner.
+            SchedulerState scheduler = new SchedulerState
+            {
+                EntityState = "existing-state",
+                LockedBy = "previous-owner",
+            };
+            RequestMessage lockRequest = new RequestMessage
+            {
+                Id = Guid.NewGuid(),
+                ParentInstanceId = "owner",
+                LockSet = new[] { new EntityId("testentity", "test-key") },
+            };
+            scheduler.Enqueue(lockRequest);
+            RequestMessage operation = new RequestMessage
+            {
+                Id = Guid.NewGuid(),
+                Operation = "queued",
+                ParentInstanceId = queuedCaller,
+            };
+            if (queuedCaller != null)
+            {
+                scheduler.Enqueue(operation);
+            }
+
+            using CapturingOrchestrationService service = new CapturingOrchestrationService();
+            int workerCalls = 0;
+            DispatchMiddlewarePipeline pipeline = new DispatchMiddlewarePipeline();
+            pipeline.Add((context, next) =>
+            {
+                EntityBatchRequest request = context.GetProperty<EntityBatchRequest>();
+                workerCalls++;
+                Assert.AreEqual(1, request.Operations.Count);
+                Assert.AreEqual(operation.Id, request.Operations[0].Id);
+                Assert.AreEqual("existing-state", request.EntityState);
+                context.SetProperty(new EntityBatchResult
+                {
+                    EntityState = "updated-state",
+                    Results = new List<OperationResult> { new OperationResult { Result = "done" } },
+                    Actions = new List<OperationAction>(),
+                });
+                return Task.CompletedTask;
+            });
+            TaskEntityDispatcher dispatcher = new TaskEntityDispatcher(
+                service,
+                new NameVersionObjectManager<TaskEntity>(),
+                pipeline,
+                new LogHelper(null),
+                ErrorPropagationMode.UseFailureDetails,
+                null);
+            OrchestrationRuntimeState runtimeState = CreateEntityRuntimeState();
+            runtimeState.ExecutionStartedEvent.Input = JsonConvert.SerializeObject(scheduler);
+            TaskOrchestrationWorkItem workItem = new TaskOrchestrationWorkItem
+            {
+                InstanceId = runtimeState.OrchestrationInstance.InstanceId,
+                OrchestrationRuntimeState = runtimeState,
+                LockedUntilUtc = DateTime.MaxValue,
+                NewMessages = new[] { EntityMessage(new ReleaseMessage { ParentInstanceId = "previous-owner" }) },
+            };
+
+            // 2. Releasing the old lock grants the queued lock without calling the worker.
+            await ProcessEntitySessionAsync(dispatcher, workItem);
+            Assert.AreEqual(0, workerCalls);
+            SchedulerState saved = JsonConvert.DeserializeObject<SchedulerState>(service.State.Input);
+            Assert.AreEqual("owner", saved.LockedBy);
+            Assert.AreEqual("existing-state", saved.EntityState);
+            Assert.AreEqual(queuedCaller == null ? 0 : 1, saved.Queue?.Count ?? 0);
+            Assert.IsTrue(service.Messages.Any(message =>
+                message.OrchestrationInstance.InstanceId == "owner"
+                && ((EventRaisedEvent)message.Event).Name == lockRequest.Id.ToString()));
+            TaskMessage[] continuations = service.Messages.Where(message =>
+                ((EventRaisedEvent)message.Event).Name == EntityMessageEventNames.ContinueMessageEventName).ToArray();
+            Assert.AreEqual(expectContinuation ? 1 : 0, continuations.Length);
+
+            if (expectContinuation)
+            {
+                // 3. The emitted continuation runs the queued call without another owner message.
+                Assert.AreEqual(workItem.InstanceId, continuations[0].OrchestrationInstance.InstanceId);
+                workItem.NewMessages = continuations;
+                await ProcessEntitySessionAsync(dispatcher, workItem);
+                Assert.AreEqual(1, workerCalls);
+                saved = JsonConvert.DeserializeObject<SchedulerState>(service.State.Input);
+                Assert.AreEqual("owner", saved.LockedBy);
+                Assert.AreEqual("updated-state", saved.EntityState);
+                Assert.IsNull(saved.Queue);
+                Assert.AreEqual(1, service.Messages.Count);
+                TaskMessage response = service.Messages[0];
+                Assert.AreEqual("owner", response.OrchestrationInstance.InstanceId);
+                EventRaisedEvent responseEvent = (EventRaisedEvent)response.Event;
+                Assert.AreEqual(operation.Id.ToString(), responseEvent.Name);
+                Assert.AreEqual("done", JsonConvert.DeserializeObject<ResponseMessage>(responseEvent.Input).Result);
+            }
+        }
+
         [TestMethod]
         public async Task ExtendedSession_NoWorkerBatches_PreserveStateAndQueueChanges()
         {
@@ -551,13 +652,21 @@ namespace DurableTask.Core.Tests
                 Session = session,
             };
 
-            // Exercise the real session loop without starting background dispatchers or changing production visibility.
-            MethodInfo processSession = typeof(TaskEntityDispatcher).GetMethod(
-                "OnProcessWorkItemSessionAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.IsNotNull(processSession);
-            await (Task)processSession.Invoke(dispatcher, new object[] { workItem });
+            await ProcessEntitySessionAsync(dispatcher, workItem);
             Assert.IsTrue(session.Ended);
             return service.Checkpoints;
+        }
+
+        static async Task ProcessEntitySessionAsync(
+            TaskEntityDispatcher dispatcher,
+            TaskOrchestrationWorkItem workItem)
+        {
+            // Run the real session loop without starting background dispatchers.
+            MethodInfo processSession = typeof(TaskEntityDispatcher).GetMethod(
+                "OnProcessWorkItemSessionAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(processSession);
+            await (Task)processSession.Invoke(dispatcher, new object[] { workItem });
         }
 
         static TaskMessage EntityOperation(string operation, string parent = null) => EntityMessage(new RequestMessage
