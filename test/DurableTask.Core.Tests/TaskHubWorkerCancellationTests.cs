@@ -204,6 +204,62 @@ namespace DurableTask.Core.Tests
             await first.WaitAsync(Timeout);
             await worker.StopAsync(true);
         }
+
+        [TestMethod]
+        public async Task StopAsyncWithToken_CanceledDuringDrain_ForcesStopBeforeDrainTimeout()
+        {
+            var inner = new LocalOrchestrationService();
+            var (service, spy) = ServiceSpy.Create(inner);
+            var worker = new TaskHubWorker(service);
+            worker.AddTaskOrchestrations(typeof(BlockingActivityOrchestration))
+                .AddTaskActivities(typeof(BlockingActivity));
+            await worker.StartAsync();
+
+            try
+            {
+                var client = new TaskHubClient(inner);
+                await client.CreateOrchestrationInstanceAsync(typeof(BlockingActivityOrchestration), null);
+                await BlockingActivity.Entered.Task.WaitAsync(Timeout);
+
+                // The activity is still running, so a graceful stop has to drain. The deadline fires during that drain.
+                using var deadline = new CancellationTokenSource();
+                Task stop = worker.StopAsync(deadline.Token);
+                await Task.Delay(TimeSpan.FromMilliseconds(200));
+                deadline.Cancel();
+
+                // The graceful drain alone waits about 8 seconds; the deadline must end it well before that.
+                Task finished = await Task.WhenAny(stop, Task.Delay(TimeSpan.FromSeconds(5)));
+                Assert.AreSame(stop, finished, "StopAsync should stop waiting for the activity once the deadline fires.");
+                await stop;
+
+                CollectionAssert.AreEqual(new[] { true }, spy.StopCalls);
+            }
+            finally
+            {
+                BlockingActivity.Release.TrySetResult(true);
+            }
+        }
+
+        public sealed class BlockingActivityOrchestration : TaskOrchestration<string, string>
+        {
+            public override Task<string> RunTask(OrchestrationContext context, string input)
+            {
+                return context.ScheduleTask<string>(typeof(BlockingActivity), input);
+            }
+        }
+
+        public sealed class BlockingActivity : TaskActivity<string, string>
+        {
+            public static readonly TaskCompletionSource<bool> Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public static readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override string Execute(TaskContext context, string input)
+            {
+                Entered.TrySetResult(true);
+                Release.Task.Wait();
+                return input;
+            }
+        }
     }
 }
 #endif

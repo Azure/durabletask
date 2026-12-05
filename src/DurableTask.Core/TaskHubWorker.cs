@@ -368,23 +368,30 @@ namespace DurableTask.Core
         }
 
         /// <summary>
-        ///     Gracefully stops the TaskHubWorker, unless the token is already canceled.
+        ///     Gracefully stops the TaskHubWorker. When the token is canceled during the shutdown, the worker stops
+        ///     waiting for in-progress work and finishes as with <c>StopAsync(true)</c>.
         /// </summary>
         /// <param name="cancellationToken">
         ///     Token that signals the graceful shutdown period is over, for example from a hosted service.
-        ///     When it is already canceled on entry, the worker is stopped as with <c>StopAsync(true)</c>.
-        ///     The call never skips the stop because of the token, so the worker is not left running.
+        ///     It is read when the stop runs, so a token canceled while the stop waits for the start lock or
+        ///     while it drains also forces the stop. The call never skips the stop because of the token, so the
+        ///     worker is not left running.
         /// </param>
-        public async Task StopAsync(CancellationToken cancellationToken)
+        public Task StopAsync(CancellationToken cancellationToken)
         {
-            await this.StopAsync(cancellationToken.IsCancellationRequested);
+            return this.StopAsyncCore(false, cancellationToken);
         }
 
         /// <summary>
         ///     Stops the TaskHubWorker
         /// </summary>
         /// <param name="isForced">True if forced shutdown, false if graceful shutdown</param>
-        public async Task StopAsync(bool isForced)
+        public Task StopAsync(bool isForced)
+        {
+            return this.StopAsyncCore(isForced, CancellationToken.None);
+        }
+
+        async Task StopAsyncCore(bool isForced, CancellationToken deadline)
         {
             await this.slimLock.WaitAsync();
             try
@@ -396,14 +403,15 @@ namespace DurableTask.Core
 
                     var dispatcherShutdowns = new Task[]
                     {
-                        this.orchestrationDispatcher.StopAsync(isForced),
-                        this.activityDispatcher.StopAsync(isForced),
-                        this.dispatchEntitiesSeparately ? this.entityDispatcher.StopAsync(isForced) : Task.CompletedTask,
+                        this.orchestrationDispatcher.StopAsync(isForced, deadline),
+                        this.activityDispatcher.StopAsync(isForced, deadline),
+                        this.dispatchEntitiesSeparately ? this.entityDispatcher.StopAsync(isForced, deadline) : Task.CompletedTask,
                     };
 
                     await Task.WhenAll(dispatcherShutdowns);
 
-                    await this.orchestrationService.StopAsync(isForced);
+                    // A deadline that fired during the drain makes this a forced stop for the backend too.
+                    await this.orchestrationService.StopAsync(isForced || deadline.IsCancellationRequested);
 
                     this.logHelper.TaskHubWorkerStopped(sw.Elapsed);
                     this.isStarted = false;
