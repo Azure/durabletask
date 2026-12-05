@@ -284,11 +284,27 @@ namespace DurableTask.Core
         ///     Starts the TaskHubWorker so it begins processing orchestrations and activities
         /// </summary>
         /// <returns></returns>
-        public async Task<TaskHubWorker> StartAsync()
+        public Task<TaskHubWorker> StartAsync()
         {
-            await this.slimLock.WaitAsync();
+            return this.StartAsync(CancellationToken.None);
+        }
+
+        /// <summary>
+        ///     Starts the TaskHubWorker so it begins processing orchestrations and activities
+        /// </summary>
+        /// <param name="cancellationToken">
+        ///     Token that cancels the start request, for example from a hosted service. It is observed before startup begins;
+        ///     once the worker has started to start, the startup runs to completion.
+        /// </param>
+        /// <returns></returns>
+        /// <exception cref="OperationCanceledException">The token was canceled before the worker began to start.</exception>
+        public async Task<TaskHubWorker> StartAsync(CancellationToken cancellationToken)
+        {
+            await this.slimLock.WaitAsync(cancellationToken);
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (this.isStarted)
                 {
                     throw new InvalidOperationException("Worker is already started");
@@ -352,10 +368,31 @@ namespace DurableTask.Core
         }
 
         /// <summary>
+        ///     Gracefully stops the TaskHubWorker. When the token is canceled while in-progress work drains, the worker
+        ///     stops waiting for it and stops as with <c>StopAsync(true)</c>. Once the backend's graceful stop has
+        ///     begun, the token is not observed; the backend's <c>StopAsync(bool)</c> takes no token.
+        /// </summary>
+        /// <param name="cancellationToken">
+        ///     Token that signals the graceful shutdown period is over, for example from a hosted service.
+        ///     It is read when the stop runs, so a token canceled while the stop waits for the start lock or
+        ///     while it drains also forces the stop. The call never skips the stop because of the token, so the
+        ///     worker is not left running.
+        /// </param>
+        public Task StopAsync(CancellationToken cancellationToken)
+        {
+            return this.StopAsyncCore(false, cancellationToken);
+        }
+
+        /// <summary>
         ///     Stops the TaskHubWorker
         /// </summary>
         /// <param name="isForced">True if forced shutdown, false if graceful shutdown</param>
-        public async Task StopAsync(bool isForced)
+        public Task StopAsync(bool isForced)
+        {
+            return this.StopAsyncCore(isForced, CancellationToken.None);
+        }
+
+        async Task StopAsyncCore(bool isForced, CancellationToken deadline)
         {
             await this.slimLock.WaitAsync();
             try
@@ -367,14 +404,15 @@ namespace DurableTask.Core
 
                     var dispatcherShutdowns = new Task[]
                     {
-                        this.orchestrationDispatcher.StopAsync(isForced),
-                        this.activityDispatcher.StopAsync(isForced),
-                        this.dispatchEntitiesSeparately ? this.entityDispatcher.StopAsync(isForced) : Task.CompletedTask,
+                        this.orchestrationDispatcher.StopAsync(isForced, deadline),
+                        this.activityDispatcher.StopAsync(isForced, deadline),
+                        this.dispatchEntitiesSeparately ? this.entityDispatcher.StopAsync(isForced, deadline) : Task.CompletedTask,
                     };
 
                     await Task.WhenAll(dispatcherShutdowns);
 
-                    await this.orchestrationService.StopAsync(isForced);
+                    // A deadline that fired during the drain makes this a forced stop for the backend too.
+                    await this.orchestrationService.StopAsync(isForced || deadline.IsCancellationRequested);
 
                     this.logHelper.TaskHubWorkerStopped(sw.Elapsed);
                     this.isStarted = false;
