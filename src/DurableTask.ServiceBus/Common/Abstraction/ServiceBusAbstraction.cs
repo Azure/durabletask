@@ -313,6 +313,87 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         public string SasKey => ConnectionStringProperties.SharedAccessKey;
     }
 
+    internal static class MessageBatchSender
+    {
+        /// <summary>
+        /// Sends the messages in order, using as many batches as needed to respect the maximum batch size.
+        /// When called within an ambient transaction, all batches are part of the same transaction.
+        /// </summary>
+        /// <exception cref="Azure.Messaging.ServiceBus.ServiceBusException">
+        /// A single message exceeds the maximum batch size (reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/>).
+        /// </exception>
+        public static async Task SendInBatchesAsync(
+            Azure.Messaging.ServiceBus.ServiceBusSender sender,
+            IEnumerable<Azure.Messaging.ServiceBus.ServiceBusMessage> messages)
+        {
+            Azure.Messaging.ServiceBus.ServiceBusMessageBatch batch = null;
+            int batchesSent = 0;
+            int messagesSent = 0;
+            try
+            {
+                foreach (Azure.Messaging.ServiceBus.ServiceBusMessage message in messages)
+                {
+                    if (batch == null)
+                    {
+                        batch = await sender.CreateMessageBatchAsync();
+                    }
+
+                    if (batch.TryAddMessage(message))
+                    {
+                        continue;
+                    }
+
+                    if (batch.Count == 0)
+                    {
+                        throw CreateMessageTooLargeException(sender, message, batch);
+                    }
+
+                    await sender.SendMessagesAsync(batch);
+                    batchesSent++;
+                    messagesSent += batch.Count;
+                    batch.Dispose();
+                    batch = null;
+
+                    batch = await sender.CreateMessageBatchAsync();
+                    if (!batch.TryAddMessage(message))
+                    {
+                        throw CreateMessageTooLargeException(sender, message, batch);
+                    }
+                }
+
+                if (batch != null && batch.Count > 0)
+                {
+                    await sender.SendMessagesAsync(batch);
+                    batchesSent++;
+                    messagesSent += batch.Count;
+                }
+            }
+            finally
+            {
+                batch?.Dispose();
+            }
+
+            if (batchesSent > 1)
+            {
+                TraceHelper.Trace(
+                    TraceEventType.Information,
+                    "MessageBatchSender-SendInBatchesAsync-Split",
+                    () => $"Sent {messagesSent} message(s) to '{sender.EntityPath}' in {batchesSent} batches because they did not fit in a single batch.");
+            }
+        }
+
+        static Azure.Messaging.ServiceBus.ServiceBusException CreateMessageTooLargeException(
+            Azure.Messaging.ServiceBus.ServiceBusSender sender,
+            Azure.Messaging.ServiceBus.ServiceBusMessage message,
+            Azure.Messaging.ServiceBus.ServiceBusMessageBatch batch)
+        {
+            string error = $"Message '{message.MessageId}' ({message.Body.ToMemory().Length} body bytes) for '{sender.EntityPath}' " +
+                           $"exceeds the maximum batch size of {batch.MaxSizeInBytes} bytes and cannot be sent.";
+            TraceHelper.Trace(TraceEventType.Error, "MessageBatchSender-SendInBatchesAsync-MessageTooLarge", () => error);
+            return new Azure.Messaging.ServiceBus.ServiceBusException(error, Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded);
+        }
+    }
+
     /// <inheritdoc />
     public class MessageSender
     {
@@ -334,34 +415,11 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         }
 
         /// <summary>
-        /// Sends the messages in a single batch. Messages that do not fit in the batch are not sent and are traced as errors.
+        /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
         /// </summary>
-        public async Task SendAsync(IEnumerable<Message> messageList)
+        public Task SendAsync(IEnumerable<Message> messageList)
         {
-            using (Azure.Messaging.ServiceBus.ServiceBusMessageBatch batch = await sender.CreateMessageBatchAsync())
-            {
-                int droppedCount = 0;
-                long droppedBodyBytes = 0;
-                foreach (Azure.Messaging.ServiceBus.ServiceBusMessage sbMessage in messageList)
-                {
-                    if (!batch.TryAddMessage(sbMessage))
-                    {
-                        droppedCount++;
-                        droppedBodyBytes += sbMessage.Body.ToMemory().Length;
-                    }
-                }
-
-                if (droppedCount > 0)
-                {
-                    TraceHelper.Trace(
-                        TraceEventType.Error,
-                        "MessageSender-SendAsync-MessagesDropped",
-                        () => $"{droppedCount} message(s) ({droppedBodyBytes} body bytes) did not fit in the batch for '{sender.EntityPath}' " +
-                              $"and were not sent; {batch.Count} message(s) were added to the batch (maximum batch size: {batch.MaxSizeInBytes} bytes).");
-                }
-
-                await sender.SendMessagesAsync(batch);
-            }
+            return MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task CloseAsync()
@@ -423,9 +481,12 @@ namespace DurableTask.ServiceBus.Common.Abstraction
             sender = serviceBusConnection.GetSendViaEntityScopedClient(entityPath).CreateSender(entityPath);
         }
 
-        public async Task SendAsync(List<Message> messageList)
+        /// <summary>
+        /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
+        /// </summary>
+        public Task SendAsync(List<Message> messageList)
         {
-            await sender.SendMessagesAsync(messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m).ToList());
+            return MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task SendAsync(Message message)
