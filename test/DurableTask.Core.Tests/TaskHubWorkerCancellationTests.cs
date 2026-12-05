@@ -237,6 +237,8 @@ namespace DurableTask.Core.Tests
             finally
             {
                 BlockingActivity.Release.TrySetResult(true);
+                // Stops the worker when an assertion above failed; a no-op once it has stopped.
+                await worker.StopAsync(true);
             }
         }
 

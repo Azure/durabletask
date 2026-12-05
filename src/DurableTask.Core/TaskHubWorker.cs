@@ -368,8 +368,9 @@ namespace DurableTask.Core
         }
 
         /// <summary>
-        ///     Gracefully stops the TaskHubWorker. When the token is canceled during the shutdown, the worker stops
-        ///     waiting for in-progress work and finishes as with <c>StopAsync(true)</c>.
+        ///     Gracefully stops the TaskHubWorker. When the token is canceled while in-progress work drains, the worker
+        ///     stops waiting for it and stops as with <c>StopAsync(true)</c>. Once the backend's graceful stop has
+        ///     begun, the token is not observed; the backend's <c>StopAsync(bool)</c> takes no token.
         /// </summary>
         /// <param name="cancellationToken">
         ///     Token that signals the graceful shutdown period is over, for example from a hosted service.
