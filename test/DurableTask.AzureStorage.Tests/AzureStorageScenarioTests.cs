@@ -1595,10 +1595,11 @@ namespace DurableTask.AzureStorage.Tests
             var azureStorageClient = new AzureStorageClient(settings);
             var messageManager = new MessageManager(settings, azureStorageClient, largeMessageContainerName);
             var trackingStore = new PurgeAfterExistenceCheckTrackingStore(azureStorageClient, messageManager);
-            await trackingStore.CreateAsync();
 
             try
             {
+                await trackingStore.CreateAsync();
+
                 string instanceId = Guid.NewGuid().ToString("N");
                 var executionStartedEvent = new ExecutionStartedEvent(-1, string.Empty)
                 {
