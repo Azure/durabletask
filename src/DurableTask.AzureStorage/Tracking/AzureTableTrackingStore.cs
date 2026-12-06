@@ -964,10 +964,22 @@ namespace DurableTask.AzureStorage.Tracking
                 e.HttpStatusCode == (int)HttpStatusCode.NotFound &&
                 e.ErrorCode == "ResourceNotFound")
             {
-                // The row can be purged after the existence check above.
+                // The row can be purged after the existence check above. Clean up best-effort: if this throws, the
+                // retried message returns early at the existence check and the blob would never be deleted.
                 foreach (string blobName in largeMessageBlobs)
                 {
-                    await this.messageManager.DeleteBlobAsync(blobName, cancellationToken);
+                    try
+                    {
+                        await this.messageManager.DeleteBlobAsync(blobName, cancellationToken);
+                    }
+                    catch (Exception blobException) when (!(blobException is OperationCanceledException))
+                    {
+                        this.settings.Logger.GeneralWarning(
+                            this.storageAccountName,
+                            this.taskHubName,
+                            $"Failed to delete large message blob {blobName} for purged instance: {blobException.Message}",
+                            instanceId);
+                    }
                 }
                 return;
             }

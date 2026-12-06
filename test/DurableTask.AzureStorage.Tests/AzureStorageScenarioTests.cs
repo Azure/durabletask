@@ -1614,6 +1614,18 @@ namespace DurableTask.AzureStorage.Tests
 
                 // Large enough to exceed the table property limit, so the reason is uploaded to a blob before the merge.
                 string oversizedReason = new string('x', 64 * 1024);
+
+                // Without a purge, the same update keeps its blob. This shows the race assertion below is not vacuous.
+                string controlInstanceId = Guid.NewGuid().ToString("N");
+                executionStartedEvent.OrchestrationInstance = new OrchestrationInstance
+                {
+                    InstanceId = controlInstanceId,
+                    ExecutionId = Guid.NewGuid().ToString("N"),
+                };
+                Assert.IsTrue(await trackingStore.SetNewExecutionAsync(executionStartedEvent, null, null));
+                await trackingStore.UpdateStatusForTerminationAsync(controlInstanceId, new ExecutionTerminatedEvent(-1, oversizedReason));
+                Assert.AreEqual(1, await this.GetBlobCount(largeMessageContainerName, controlInstanceId));
+
                 trackingStore.PurgeAfterNextExistenceCheck = true;
 
                 await trackingStore.UpdateStatusForTerminationAsync(instanceId, new ExecutionTerminatedEvent(-1, oversizedReason));
