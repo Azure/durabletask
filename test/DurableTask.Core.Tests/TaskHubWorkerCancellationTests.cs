@@ -16,11 +16,13 @@ namespace DurableTask.Core.Tests
 {
     using System;
     using System.Collections.Generic;
+    using System.Diagnostics.Tracing;
     using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using DurableTask.Emulator;
     using DurableTask.Test.Orchestrations;
+    using Microsoft.Extensions.Logging;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
 
     [TestClass]
@@ -46,25 +48,23 @@ namespace DurableTask.Core.Tests
 
             using var cts = new CancellationTokenSource();
             TaskHubWorker started = await worker.StartAsync(cts.Token);
-            Assert.AreSame(worker, started);
 
             try
             {
+                Assert.AreSame(worker, started);
                 OrchestrationInstance instance = await client.CreateOrchestrationInstanceAsync(typeof(SimplestGreetingsOrchestration), null);
                 OrchestrationState state = await client.WaitForOrchestrationAsync(instance, Timeout);
                 Assert.AreEqual(OrchestrationStatus.Completed, state.OrchestrationStatus);
 
                 await worker.StopAsync(cts.Token);
+                // Restart before cleanup to verify that the token-based stop took effect.
+                await worker.StartAsync();
             }
             finally
             {
                 // Stops the worker when the wait or an assertion above failed; a no-op once it has stopped.
                 await worker.StopAsync(true);
             }
-
-            // A stopped worker can be started again, which shows the stop took effect.
-            await worker.StartAsync();
-            await worker.StopAsync(true);
         }
 
         [TestMethod]
@@ -156,7 +156,9 @@ namespace DurableTask.Core.Tests
         public async Task StopAsyncWithToken_ForwardsForcedFlagFromToken()
         {
             var (service, spy) = ServiceSpy.Create(new LocalOrchestrationService());
-            var worker = new TaskHubWorker(service);
+            using var listener = new StoppingEventListener();
+            using var loggerFactory = LoggerFactory.Create(builder => { });
+            var worker = new TaskHubWorker(service, loggerFactory);
             worker.AddTaskOrchestrations(typeof(SimplestGreetingsOrchestration));
 
             using var live = new CancellationTokenSource();
@@ -169,6 +171,28 @@ namespace DurableTask.Core.Tests
             await worker.StopAsync(canceled.Token);
 
             CollectionAssert.AreEqual(new[] { false, true }, spy.StopCalls);
+            CollectionAssert.AreEqual(new[] { false, true }, listener.ForcedFlags);
+        }
+
+        sealed class StoppingEventListener : EventListener
+        {
+            public List<bool> ForcedFlags { get; } = new List<bool>();
+
+            protected override void OnEventSourceCreated(EventSource source)
+            {
+                if (source.Name == "DurableTask-Core")
+                {
+                    this.EnableEvents(source, EventLevel.Informational);
+                }
+            }
+
+            protected override void OnEventWritten(EventWrittenEventArgs args)
+            {
+                if (args.EventSource.Name == "DurableTask-Core" && args.EventId == 12)
+                {
+                    this.ForcedFlags.Add((bool)args.Payload![0]!);
+                }
+            }
         }
 
         [TestMethod]
@@ -211,15 +235,16 @@ namespace DurableTask.Core.Tests
             var inner = new LocalOrchestrationService();
             var (service, spy) = ServiceSpy.Create(inner);
             var worker = new TaskHubWorker(service);
+            var activity = new BlockingActivity();
             worker.AddTaskOrchestrations(typeof(BlockingActivityOrchestration))
-                .AddTaskActivities(typeof(BlockingActivity));
+                .AddTaskActivities(activity);
             await worker.StartAsync();
 
             try
             {
                 var client = new TaskHubClient(inner);
                 await client.CreateOrchestrationInstanceAsync(typeof(BlockingActivityOrchestration), null);
-                await BlockingActivity.Entered.Task.WaitAsync(Timeout);
+                await activity.Entered.Task.WaitAsync(Timeout);
 
                 // The activity is still running, so a graceful stop has to drain. The deadline fires during that drain.
                 using var deadline = new CancellationTokenSource();
@@ -236,7 +261,7 @@ namespace DurableTask.Core.Tests
             }
             finally
             {
-                BlockingActivity.Release.TrySetResult(true);
+                activity.Release.TrySetResult(true);
                 // Stops the worker when an assertion above failed; a no-op once it has stopped.
                 await worker.StopAsync(true);
             }
@@ -252,8 +277,8 @@ namespace DurableTask.Core.Tests
 
         public sealed class BlockingActivity : TaskActivity<string, string>
         {
-            public static readonly TaskCompletionSource<bool> Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            public static readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource<bool> Entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
             protected override string Execute(TaskContext context, string input)
             {

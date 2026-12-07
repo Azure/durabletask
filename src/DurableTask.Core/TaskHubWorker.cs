@@ -399,6 +399,7 @@ namespace DurableTask.Core
             {
                 if (this.isStarted)
                 {
+                    isForced |= deadline.IsCancellationRequested;
                     this.logHelper.TaskHubWorkerStopping(isForced);
                     var sw = Stopwatch.StartNew();
 
