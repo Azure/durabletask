@@ -153,6 +153,7 @@ namespace DurableTask.Core.Tests
         }
 
         [TestMethod]
+        [DoNotParallelize]
         public async Task StopAsyncWithToken_ForwardsForcedFlagFromToken()
         {
             var (service, spy) = ServiceSpy.Create(new LocalOrchestrationService());
