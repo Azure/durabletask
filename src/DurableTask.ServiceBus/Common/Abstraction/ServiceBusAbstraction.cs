@@ -481,12 +481,9 @@ namespace DurableTask.ServiceBus.Common.Abstraction
             sender = serviceBusConnection.GetSendViaEntityScopedClient(entityPath).CreateSender(entityPath);
         }
 
-        /// <summary>
-        /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
-        /// </summary>
-        public Task SendAsync(List<Message> messageList)
+        public async Task SendAsync(List<Message> messageList)
         {
-            return MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
+            await sender.SendMessagesAsync(messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m).ToList());
         }
 
         public async Task SendAsync(Message message)

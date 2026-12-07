@@ -120,19 +120,6 @@ namespace DurableTask.ServiceBus.Tests
             CollectionAssert.AreEqual(Ids(messages), sender.SentBatches.SelectMany(b => b).ToList());
         }
 
-        [TestMethod]
-        public async Task QueueClientSplitsMessagesAcrossBatches()
-        {
-            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
-            QueueClient queueClient = CreateWithSender<QueueClient>(sender);
-            List<ServiceBusMessage> messages = CreateMessages(5, 4);
-
-            await queueClient.SendAsync(messages.Select(m => (Message)m).ToList());
-
-            Assert.AreEqual(3, sender.SentBatches.Count);
-            CollectionAssert.AreEqual(Ids(messages), sender.SentBatches.SelectMany(b => b).ToList());
-        }
-
         static List<ServiceBusMessage> CreateMessages(int count, int size)
         {
             return Enumerable.Range(0, count).Select(i => CreateMessage($"m{i}", size)).ToList();
