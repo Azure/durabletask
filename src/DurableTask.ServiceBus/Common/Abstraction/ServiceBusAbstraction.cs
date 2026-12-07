@@ -413,9 +413,9 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// <summary>
         /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
         /// </summary>
-        public Task SendAsync(IEnumerable<Message> messageList)
+        public async Task SendAsync(IEnumerable<Message> messageList)
         {
-            return MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
+            await MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task CloseAsync()
@@ -480,9 +480,9 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// <summary>
         /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
         /// </summary>
-        public Task SendAsync(List<Message> messageList)
+        public async Task SendAsync(List<Message> messageList)
         {
-            return MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
+            await MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task SendAsync(Message message)
