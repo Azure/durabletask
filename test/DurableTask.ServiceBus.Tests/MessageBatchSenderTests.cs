@@ -77,34 +77,56 @@ namespace DurableTask.ServiceBus.Tests
 
             await MessageBatchSender.SendInBatchesAsync(sender, messages);
 
-            CollectionAssert.AreEqual(Ids(messages), sender.SentBatches.SelectMany(b => b).ToList());
+            CollectionAssert.AreEqual(Ids(messages), sender.SentIds);
         }
 
         [TestMethod]
-        public async Task OversizedFirstMessageThrowsMessageSizeExceeded()
+        public async Task MessageLargerThanBatchIsSentAlone()
         {
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
             var messages = new List<ServiceBusMessage> { CreateMessage("big", 11), CreateMessage("m1", 1) };
 
-            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+            await MessageBatchSender.SendInBatchesAsync(sender, messages);
 
-            Assert.AreEqual(ServiceBusFailureReason.MessageSizeExceeded, exception.Reason);
-            StringAssert.Contains(exception.Message, "big");
-            Assert.AreEqual(0, sender.SentBatches.Count);
+            CollectionAssert.AreEqual(new[] { "alone:big", "batch:m1" }, sender.Sends);
         }
 
         [TestMethod]
-        public async Task OversizedMessageAfterRolloverThrowsMessageSizeExceeded()
+        public async Task PendingBatchIsSentBeforeMessageSentAlone()
         {
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
-            var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("m1", 4), CreateMessage("big", 11) };
+            var messages = new List<ServiceBusMessage>
+            {
+                CreateMessage("m0", 4), CreateMessage("m1", 4), CreateMessage("big", 11), CreateMessage("m3", 4), CreateMessage("m4", 4),
+            };
+
+            await MessageBatchSender.SendInBatchesAsync(sender, messages);
+
+            CollectionAssert.AreEqual(new[] { "batch:m0,m1", "alone:big", "batch:m3,m4" }, sender.Sends, "Message order must be preserved.");
+        }
+
+        [TestMethod]
+        public async Task ConsecutiveMessagesLargerThanBatchAreEachSentAlone()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
+            var messages = new List<ServiceBusMessage> { CreateMessage("big0", 11), CreateMessage("big1", 15) };
+
+            await MessageBatchSender.SendInBatchesAsync(sender, messages);
+
+            CollectionAssert.AreEqual(new[] { "alone:big0", "alone:big1" }, sender.Sends);
+        }
+
+        [TestMethod]
+        public async Task MessageLargerThanEntityLimitPropagatesMessageSizeExceeded()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes, maxMessageSizeInBytes: 20);
+            var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("huge", 21) };
 
             ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
                 () => MessageBatchSender.SendInBatchesAsync(sender, messages));
 
             Assert.AreEqual(ServiceBusFailureReason.MessageSizeExceeded, exception.Reason);
-            StringAssert.Contains(exception.Message, "big");
+            CollectionAssert.AreEqual(new[] { "batch:m0" }, sender.Sends);
         }
 
         [TestMethod]
@@ -118,6 +140,30 @@ namespace DurableTask.ServiceBus.Tests
 
             Assert.AreEqual(3, sender.SentBatches.Count);
             CollectionAssert.AreEqual(Ids(messages), sender.SentBatches.SelectMany(b => b).ToList());
+        }
+
+        [TestMethod]
+        public async Task QueueClientSplitsMessagesAcrossBatches()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
+            QueueClient queueClient = CreateWithSender<QueueClient>(sender);
+            List<ServiceBusMessage> messages = CreateMessages(5, 4);
+
+            await queueClient.SendAsync(messages.Select(m => (Message)m).ToList());
+
+            Assert.AreEqual(3, sender.SentBatches.Count);
+            CollectionAssert.AreEqual(Ids(messages), sender.SentBatches.SelectMany(b => b).ToList());
+        }
+
+        [TestMethod]
+        public async Task QueueClientSendsMessageLargerThanBatchAlone()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
+            QueueClient queueClient = CreateWithSender<QueueClient>(sender);
+
+            await queueClient.SendAsync(new List<Message> { CreateMessage("big", 15) });
+
+            CollectionAssert.AreEqual(new[] { "alone:big" }, sender.Sends);
         }
 
         static List<ServiceBusMessage> CreateMessages(int count, int size)
@@ -150,21 +196,31 @@ namespace DurableTask.ServiceBus.Tests
 
         /// <summary>
         /// Sender whose batches accept messages while the sum of their body sizes fits in the maximum batch size.
+        /// Messages sent alone are rejected with <see cref="ServiceBusFailureReason.MessageSizeExceeded"/> above the entity limit.
         /// </summary>
         sealed class FakeServiceBusSender : ServiceBusSender
         {
             readonly long maxBatchSizeInBytes;
+            readonly long maxMessageSizeInBytes;
             readonly Dictionary<ServiceBusMessageBatch, List<ServiceBusMessage>> batchContents =
                 new Dictionary<ServiceBusMessageBatch, List<ServiceBusMessage>>();
 
-            public FakeServiceBusSender(long maxBatchSizeInBytes)
+            public FakeServiceBusSender(long maxBatchSizeInBytes, long maxMessageSizeInBytes = long.MaxValue)
             {
                 this.maxBatchSizeInBytes = maxBatchSizeInBytes;
+                this.maxMessageSizeInBytes = maxMessageSizeInBytes;
             }
 
             public override string EntityPath => "test-entity";
 
             public List<List<string>> SentBatches { get; } = new List<List<string>>();
+
+            /// <summary>
+            /// Every send in order, as "batch:id1,id2" or "alone:id".
+            /// </summary>
+            public List<string> Sends { get; } = new List<string>();
+
+            public List<string> SentIds { get; } = new List<string>();
 
             public override ValueTask<ServiceBusMessageBatch> CreateMessageBatchAsync(CancellationToken cancellationToken = default)
             {
@@ -181,7 +237,22 @@ namespace DurableTask.ServiceBus.Tests
             {
                 List<ServiceBusMessage> contents = this.batchContents[messageBatch];
                 Assert.IsTrue(contents.Count > 0, "Empty batches must not be sent.");
-                this.SentBatches.Add(Ids(contents));
+                List<string> ids = Ids(contents);
+                this.SentBatches.Add(ids);
+                this.Sends.Add("batch:" + string.Join(",", ids));
+                this.SentIds.AddRange(ids);
+                return Task.CompletedTask;
+            }
+
+            public override Task SendMessageAsync(ServiceBusMessage message, CancellationToken cancellationToken = default)
+            {
+                if (message.Body.ToMemory().Length > this.maxMessageSizeInBytes)
+                {
+                    throw new ServiceBusException("Message too large for the entity.", ServiceBusFailureReason.MessageSizeExceeded);
+                }
+
+                this.Sends.Add("alone:" + message.MessageId);
+                this.SentIds.Add(message.MessageId);
                 return Task.CompletedTask;
             }
         }
