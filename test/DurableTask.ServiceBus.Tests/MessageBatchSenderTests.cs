@@ -26,7 +26,9 @@ namespace DurableTask.ServiceBus.Tests
     [TestClass]
     public class MessageBatchSenderTests
     {
-        const long MaxBatchSizeInBytes = 10;
+        // Message sizes in the tests are in units, so the batch limit stays above the SDK minimum of 24 bytes.
+        const int BytesPerUnit = 10;
+        const long MaxBatchSizeInBytes = 10 * BytesPerUnit;
 
         [TestMethod]
         public async Task MessagesThatFitInOneBatchAreSentInASingleBatch()
@@ -119,7 +121,7 @@ namespace DurableTask.ServiceBus.Tests
         [TestMethod]
         public async Task MessageLargerThanEntityLimitPropagatesMessageSizeExceeded()
         {
-            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes, maxMessageSizeInBytes: 20);
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes, maxMessageSizeInBytes: 20 * BytesPerUnit);
             var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("huge", 21) };
 
             ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
@@ -127,6 +129,56 @@ namespace DurableTask.ServiceBus.Tests
 
             Assert.AreEqual(ServiceBusFailureReason.MessageSizeExceeded, exception.Reason);
             CollectionAssert.AreEqual(new[] { "batch:m0" }, sender.Sends);
+        }
+
+        [TestMethod]
+        public async Task SendFailureOnSecondBatchPropagatesAndStopsSending()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnBatchSend = 2 };
+            List<ServiceBusMessage> messages = CreateMessages(5, 4);
+
+            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
+                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+
+            Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
+            CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends, "No send must happen after the failed one.");
+        }
+
+        [TestMethod]
+        public async Task CreateBatchFailureAfterFirstSendPropagates()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnBatchCreate = 2 };
+            List<ServiceBusMessage> messages = CreateMessages(5, 4);
+
+            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
+                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+
+            Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
+            CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends);
+        }
+
+        [TestMethod]
+        public async Task SendAloneFailurePropagatesAndStopsSending()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnSendAlone = true };
+            var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("big", 11), CreateMessage("m2", 4) };
+
+            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
+                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+
+            Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
+            CollectionAssert.AreEqual(new[] { "batch:m0" }, sender.Sends);
+        }
+
+        [TestMethod]
+        public async Task FakeBatchReportsConfiguredMaximumSize()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
+
+            using (ServiceBusMessageBatch batch = await sender.CreateMessageBatchAsync())
+            {
+                Assert.AreEqual(MaxBatchSizeInBytes, batch.MaxSizeInBytes);
+            }
         }
 
         [TestMethod]
@@ -173,7 +225,7 @@ namespace DurableTask.ServiceBus.Tests
 
         static ServiceBusMessage CreateMessage(string id, int size)
         {
-            return new ServiceBusMessage(new byte[size]) { MessageId = id };
+            return new ServiceBusMessage(new byte[size * BytesPerUnit]) { MessageId = id };
         }
 
         static List<string> Ids(IEnumerable<ServiceBusMessage> messages)
@@ -222,12 +274,32 @@ namespace DurableTask.ServiceBus.Tests
 
             public List<string> SentIds { get; } = new List<string>();
 
+            /// <summary>1-based index of the batch send that fails; 0 means never.</summary>
+            public int FailOnBatchSend { get; set; }
+
+            /// <summary>1-based index of the batch creation that fails; 0 means never.</summary>
+            public int FailOnBatchCreate { get; set; }
+
+            public bool FailOnSendAlone { get; set; }
+
+            int batchSendCount;
+            int batchCreateCount;
+
+            static ServiceBusException TransientFailure() =>
+                new ServiceBusException("Simulated failure.", ServiceBusFailureReason.ServiceCommunicationProblem);
+
             public override ValueTask<ServiceBusMessageBatch> CreateMessageBatchAsync(CancellationToken cancellationToken = default)
             {
+                if (++this.batchCreateCount == this.FailOnBatchCreate)
+                {
+                    throw TransientFailure();
+                }
+
                 var store = new List<ServiceBusMessage>();
                 ServiceBusMessageBatch batch = ServiceBusModelFactory.ServiceBusMessageBatch(
                     this.maxBatchSizeInBytes,
                     store,
+                    new CreateMessageBatchOptions { MaxSizeInBytes = this.maxBatchSizeInBytes },
                     tryAddCallback: m => store.Sum(s => s.Body.ToMemory().Length) + m.Body.ToMemory().Length <= this.maxBatchSizeInBytes);
                 this.batchContents[batch] = store;
                 return new ValueTask<ServiceBusMessageBatch>(batch);
@@ -235,6 +307,11 @@ namespace DurableTask.ServiceBus.Tests
 
             public override Task SendMessagesAsync(ServiceBusMessageBatch messageBatch, CancellationToken cancellationToken = default)
             {
+                if (++this.batchSendCount == this.FailOnBatchSend)
+                {
+                    throw TransientFailure();
+                }
+
                 List<ServiceBusMessage> contents = this.batchContents[messageBatch];
                 Assert.IsTrue(contents.Count > 0, "Empty batches must not be sent.");
                 List<string> ids = Ids(contents);
@@ -246,6 +323,11 @@ namespace DurableTask.ServiceBus.Tests
 
             public override Task SendMessageAsync(ServiceBusMessage message, CancellationToken cancellationToken = default)
             {
+                if (this.FailOnSendAlone)
+                {
+                    throw TransientFailure();
+                }
+
                 if (message.Body.ToMemory().Length > this.maxMessageSizeInBytes)
                 {
                     throw new ServiceBusException("Message too large for the entity.", ServiceBusFailureReason.MessageSizeExceeded);

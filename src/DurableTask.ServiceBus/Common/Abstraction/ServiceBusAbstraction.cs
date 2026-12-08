@@ -328,10 +328,14 @@ namespace DurableTask.ServiceBus.Common.Abstraction
             Azure.Messaging.ServiceBus.ServiceBusMessageBatch batch = null;
             int sendCount = 0;
             int messagesSent = 0;
+            int position = -1;
+            Azure.Messaging.ServiceBus.ServiceBusMessage current = null;
             try
             {
                 foreach (Azure.Messaging.ServiceBus.ServiceBusMessage message in messages)
                 {
+                    position++;
+                    current = message;
                     if (batch == null)
                     {
                         batch = await sender.CreateMessageBatchAsync();
@@ -357,12 +361,13 @@ namespace DurableTask.ServiceBus.Common.Abstraction
                         }
                     }
 
+                    string description = DescribeMessage(message, position);
                     long maxBatchSizeInBytes = batch.MaxSizeInBytes;
                     TraceHelper.Trace(
                         TraceEventType.Information,
                         "MessageBatchSender-SendInBatchesAsync-SendingAlone",
-                        () => $"Message '{message.MessageId}' ({message.Body.ToMemory().Length} body bytes) for '{sender.EntityPath}' " +
-                              $"does not fit in a batch (maximum batch size: {maxBatchSizeInBytes} bytes) and is sent on its own.");
+                        () => $"{description} for '{sender.EntityPath}' does not fit in a batch " +
+                              $"(maximum batch size: {maxBatchSizeInBytes} bytes) and is sent on its own.");
                     await sender.SendMessageAsync(message);
                     sendCount++;
                     messagesSent++;
@@ -374,6 +379,18 @@ namespace DurableTask.ServiceBus.Common.Abstraction
                     sendCount++;
                     messagesSent += batch.Count;
                 }
+            }
+            catch (Exception exception) when (sendCount > 0)
+            {
+                int sends = sendCount, sent = messagesSent;
+                string processing = current != null ? DescribeMessage(current, position) : "no message";
+                TraceHelper.Trace(
+                    TraceEventType.Warning,
+                    "MessageBatchSender-SendInBatchesAsync-PartialSend",
+                    () => $"Sending to '{sender.EntityPath}' failed after the first {sent} message(s) (positions 0-{sent - 1}) " +
+                          $"were sent in {sends} send(s), while processing {processing}. " +
+                          $"Unless an ambient transaction rolls back, those messages remain sent. Error: {exception.Message}");
+                throw;
             }
             finally
             {
@@ -387,6 +404,12 @@ namespace DurableTask.ServiceBus.Common.Abstraction
                     "MessageBatchSender-SendInBatchesAsync-Split",
                     () => $"Sent {messagesSent} message(s) to '{sender.EntityPath}' in {sendCount} sends because they did not fit in a single batch.");
             }
+        }
+
+        static string DescribeMessage(Azure.Messaging.ServiceBus.ServiceBusMessage message, int position)
+        {
+            return $"Message at position {position} (MessageId: '{message.MessageId}', SessionId: '{message.SessionId}', " +
+                   $"{message.Body.ToMemory().Length} body bytes)";
         }
     }
 
