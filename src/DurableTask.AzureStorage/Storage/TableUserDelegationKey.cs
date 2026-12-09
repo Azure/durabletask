@@ -77,15 +77,10 @@ namespace DurableTask.AzureStorage.Storage
                 : audience.ToString().TrimEnd('/');
             string scope = resource.EndsWith("/.default", StringComparison.OrdinalIgnoreCase)
                 ? resource : resource + "/.default";
-            // Workload options may contain the SAS fence policy. Key acquisition has its own authenticated
-            // pipeline and cannot depend on an existing, unexpired workload SAS.
-            var keyOptions = new TableClientOptions { Transport = options.Transport };
-            keyOptions.Retry.Mode = options.Retry.Mode;
-            keyOptions.Retry.Delay = options.Retry.Delay;
-            keyOptions.Retry.MaxDelay = options.Retry.MaxDelay;
-            keyOptions.Retry.MaxRetries = options.Retry.MaxRetries;
-            keyOptions.Retry.NetworkTimeout = options.Retry.NetworkTimeout;
-            HttpPipeline pipeline = HttpPipelineBuilder.Build(keyOptions, new BearerTokenAuthenticationPolicy(credential, scope));
+
+            // These fresh options keep the provider's settings without the migration SAS checks.
+            // Fetching a delegation key must work before a SAS is available.
+            HttpPipeline pipeline = HttpPipelineBuilder.Build(options, new BearerTokenAuthenticationPolicy(credential, scope));
             using HttpMessage message = pipeline.CreateMessage();
             message.Request.Method = RequestMethod.Post;
             message.Request.Uri.Reset(new Uri(endpoint, "?restype=service&comp=userdelegationkey"));

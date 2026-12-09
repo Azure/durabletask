@@ -19,13 +19,19 @@ namespace DurableTask.AzureStorage
     sealed class DefaultStorageServiceClientProvider<TClient, TClientOptions> : IStorageServiceClientProvider<TClient, TClientOptions>, IStorageTokenCredentialProvider where TClientOptions : ClientOptions
     {
         readonly Func<TClientOptions, TClient> factory;
-        readonly TClientOptions options;
+        readonly Func<TClientOptions> optionsFactory;
+        readonly TClientOptions? sharedOptions;
 
-        public DefaultStorageServiceClientProvider(Func<TClientOptions, TClient> factory, TClientOptions options, TokenCredential? tokenCredential = null)
+        public DefaultStorageServiceClientProvider(
+            Func<TClientOptions, TClient> factory,
+            Func<TClientOptions> optionsFactory,
+            TokenCredential? tokenCredential = null,
+            TClientOptions? sharedOptions = null)
         {
             this.TokenCredential = tokenCredential;
+            this.sharedOptions = sharedOptions;
             this.factory = factory ?? throw new ArgumentNullException(nameof(factory));
-            this.options = options ?? throw new ArgumentNullException(nameof(options));
+            this.optionsFactory = optionsFactory ?? throw new ArgumentNullException(nameof(optionsFactory));
         }
 
         public TokenCredential? TokenCredential { get; }
@@ -37,7 +43,17 @@ namespace DurableTask.AzureStorage
 
         public TClientOptions CreateOptions()
         {
-            return this.options;
+            return this.sharedOptions ?? this.optionsFactory();
+        }
+
+        public TClientOptions CreateFreshOptions()
+        {
+            TClientOptions options = this.optionsFactory();
+            if (ReferenceEquals(options, this.sharedOptions))
+            {
+                throw new InvalidOperationException("Fresh client options are required. Use an options factory that returns a new options object on every call.");
+            }
+            return options;
         }
     }
 }

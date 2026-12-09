@@ -32,7 +32,7 @@ namespace DurableTask.AzureStorage
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Blob Storage service.
         /// </summary>
         /// <param name="connectionString">An Azure Storage connection string for the blob service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Blob Storage service client whose connection is based on the given <paramref name="connectionString"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="connectionString"/> is <see langword="null"/> or consists entirely of white space characters.
@@ -46,7 +46,28 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<BlobServiceClient, BlobClientOptions>(
                 o => new BlobServiceClient(connectionString, o),
-                options ?? new BlobClientOptions());
+                () => options ?? new BlobClientOptions(),
+                sharedOptions: options ?? new BlobClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a blob client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="connectionString">An Azure Storage connection string.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<BlobServiceClient, BlobClientOptions> ForBlobWithOptionsFactory(
+            string connectionString,
+            Func<BlobClientOptions> optionsFactory)
+        {
+            if (string.IsNullOrEmpty(connectionString))
+            {
+                throw new ArgumentNullException(nameof(connectionString));
+            }
+
+            return new DefaultStorageServiceClientProvider<BlobServiceClient, BlobClientOptions>(
+                o => new BlobServiceClient(connectionString, o),
+                optionsFactory);
         }
 
         /// <summary>
@@ -54,7 +75,7 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <param name="accountName">An Azure Storage account name.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Blob Storage service client whose connection is based on the given <paramref name="accountName"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <para>
@@ -72,11 +93,26 @@ namespace DurableTask.AzureStorage
         }
 
         /// <summary>
+        /// Creates a blob client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="accountName">An Azure Storage account name.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<BlobServiceClient, BlobClientOptions> ForBlobWithOptionsFactory(
+            string accountName,
+            TokenCredential tokenCredential,
+            Func<BlobClientOptions> optionsFactory)
+        {
+            return ForBlobWithOptionsFactory(CreateDefaultServiceUri(accountName, "blob"), tokenCredential, optionsFactory);
+        }
+
+        /// <summary>
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Blob Storage service.
         /// </summary>
         /// <param name="serviceUri">An Azure Blob Storage service URI.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Blob Storage service client whose connection is based on the given <paramref name="serviceUri"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="serviceUri"/> or <paramref name="tokenCredential"/> is <see langword="null"/>.
@@ -93,7 +129,32 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<BlobServiceClient, BlobClientOptions>(
                 o => new BlobServiceClient(serviceUri, tokenCredential, o),
-                options ?? new BlobClientOptions(), tokenCredential);
+                () => options ?? new BlobClientOptions(),
+                tokenCredential,
+                sharedOptions: options ?? new BlobClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a blob client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="serviceUri">The service URI.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<BlobServiceClient, BlobClientOptions> ForBlobWithOptionsFactory(
+            Uri serviceUri,
+            TokenCredential tokenCredential,
+            Func<BlobClientOptions> optionsFactory)
+        {
+            if (tokenCredential == null)
+            {
+                throw new ArgumentNullException(nameof(tokenCredential));
+            }
+
+            return new DefaultStorageServiceClientProvider<BlobServiceClient, BlobClientOptions>(
+                o => new BlobServiceClient(serviceUri, tokenCredential, o),
+                optionsFactory,
+                tokenCredential);
         }
 
         #endregion
@@ -104,7 +165,7 @@ namespace DurableTask.AzureStorage
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Queue Storage service.
         /// </summary>
         /// <param name="connectionString">An Azure Storage connection string for the queue service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Queue Storage service client whose connection is based on the given <paramref name="connectionString"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="connectionString"/> is <see langword="null"/> or consists entirely of white space characters.
@@ -118,7 +179,28 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<QueueServiceClient, QueueClientOptions>(
                 o => new QueueServiceClient(connectionString, o),
-                options ?? new QueueClientOptions());
+                () => options ?? new QueueClientOptions(),
+                sharedOptions: options ?? new QueueClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a queue client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="connectionString">An Azure Storage connection string.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<QueueServiceClient, QueueClientOptions> ForQueueWithOptionsFactory(
+            string connectionString,
+            Func<QueueClientOptions> optionsFactory)
+        {
+            if (string.IsNullOrEmpty(connectionString))
+            {
+                throw new ArgumentNullException(nameof(connectionString));
+            }
+
+            return new DefaultStorageServiceClientProvider<QueueServiceClient, QueueClientOptions>(
+                o => new QueueServiceClient(connectionString, o),
+                optionsFactory);
         }
 
         /// <summary>
@@ -126,7 +208,7 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <param name="accountName">An Azure Storage account name.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Queue Storage service client whose connection is based on the given <paramref name="accountName"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <para>
@@ -144,11 +226,26 @@ namespace DurableTask.AzureStorage
         }
 
         /// <summary>
+        /// Creates a queue client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="accountName">An Azure Storage account name.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<QueueServiceClient, QueueClientOptions> ForQueueWithOptionsFactory(
+            string accountName,
+            TokenCredential tokenCredential,
+            Func<QueueClientOptions> optionsFactory)
+        {
+            return ForQueueWithOptionsFactory(CreateDefaultServiceUri(accountName, "queue"), tokenCredential, optionsFactory);
+        }
+
+        /// <summary>
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Queue Storage service.
         /// </summary>
         /// <param name="serviceUri">An Azure Queue Storage service URI.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options. For custom migration settings, use ForQueueWithOptionsFactory instead.</param>
         /// <returns>An Azure Queue Storage service client whose connection is based on the given <paramref name="serviceUri"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="serviceUri"/> or <paramref name="tokenCredential"/> is <see langword="null"/>.
@@ -165,7 +262,32 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<QueueServiceClient, QueueClientOptions>(
                 o => new QueueServiceClient(serviceUri, tokenCredential, o),
-                options ?? new QueueClientOptions(), tokenCredential);
+                () => options ?? new QueueClientOptions(),
+                tokenCredential,
+                sharedOptions: options ?? new QueueClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a queue client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="serviceUri">The service URI.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<QueueServiceClient, QueueClientOptions> ForQueueWithOptionsFactory(
+            Uri serviceUri,
+            TokenCredential tokenCredential,
+            Func<QueueClientOptions> optionsFactory)
+        {
+            if (tokenCredential == null)
+            {
+                throw new ArgumentNullException(nameof(tokenCredential));
+            }
+
+            return new DefaultStorageServiceClientProvider<QueueServiceClient, QueueClientOptions>(
+                o => new QueueServiceClient(serviceUri, tokenCredential, o),
+                optionsFactory,
+                tokenCredential);
         }
 
         #endregion
@@ -176,7 +298,7 @@ namespace DurableTask.AzureStorage
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Table Storage service.
         /// </summary>
         /// <param name="connectionString">An Azure Storage connection string for the table service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Table Storage service client whose connection is based on the given <paramref name="connectionString"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="connectionString"/> is <see langword="null"/> or consists entirely of white space characters.
@@ -190,7 +312,28 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<TableServiceClient, TableClientOptions>(
                 o => new TableServiceClient(connectionString, o),
-                options ?? new TableClientOptions());
+                () => options ?? new TableClientOptions(),
+                sharedOptions: options ?? new TableClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a table client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="connectionString">An Azure Storage connection string.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<TableServiceClient, TableClientOptions> ForTableWithOptionsFactory(
+            string connectionString,
+            Func<TableClientOptions> optionsFactory)
+        {
+            if (string.IsNullOrEmpty(connectionString))
+            {
+                throw new ArgumentNullException(nameof(connectionString));
+            }
+
+            return new DefaultStorageServiceClientProvider<TableServiceClient, TableClientOptions>(
+                o => new TableServiceClient(connectionString, o),
+                optionsFactory);
         }
 
         /// <summary>
@@ -198,7 +341,7 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <param name="accountName">An Azure Storage account name.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Table Storage service client whose connection is based on the given <paramref name="accountName"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <para>
@@ -216,11 +359,26 @@ namespace DurableTask.AzureStorage
         }
 
         /// <summary>
+        /// Creates a table client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="accountName">An Azure Storage account name.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<TableServiceClient, TableClientOptions> ForTableWithOptionsFactory(
+            string accountName,
+            TokenCredential tokenCredential,
+            Func<TableClientOptions> optionsFactory)
+        {
+            return ForTableWithOptionsFactory(CreateDefaultServiceUri(accountName, "table"), tokenCredential, optionsFactory);
+        }
+
+        /// <summary>
         /// Creates an <see cref="IStorageServiceClientProvider{TClient, TClientOptions}"/> for the Azure Table Storage service.
         /// </summary>
         /// <param name="serviceUri">An Azure Table Storage service URI.</param>
         /// <param name="tokenCredential">A token credential for accessing the service.</param>
-        /// <param name="options">An optional set of client options.</param>
+        /// <param name="options">An optional set of shared client options.</param>
         /// <returns>An Azure Table Storage service client whose connection is based on the given <paramref name="serviceUri"/>.</returns>
         /// <exception cref="ArgumentNullException">
         /// <paramref name="serviceUri"/> or <paramref name="tokenCredential"/> is <see langword="null"/>.
@@ -237,10 +395,43 @@ namespace DurableTask.AzureStorage
 
             return new DefaultStorageServiceClientProvider<TableServiceClient, TableClientOptions>(
                 o => new TableServiceClient(serviceUri, tokenCredential, o),
-                options ?? new TableClientOptions(), tokenCredential);
+                () => options ?? new TableClientOptions(),
+                tokenCredential,
+                sharedOptions: options ?? new TableClientOptions());
+        }
+
+        /// <summary>
+        /// Creates a table client provider with fresh options for each client.
+        /// </summary>
+        /// <param name="serviceUri">The service URI.</param>
+        /// <param name="tokenCredential">The credential for accessing the service.</param>
+        /// <param name="optionsFactory">Creates a new, configured options object on every call.</param>
+        /// <returns>The client provider.</returns>
+        public static IStorageServiceClientProvider<TableServiceClient, TableClientOptions> ForTableWithOptionsFactory(
+            Uri serviceUri,
+            TokenCredential tokenCredential,
+            Func<TableClientOptions> optionsFactory)
+        {
+            if (tokenCredential == null)
+            {
+                throw new ArgumentNullException(nameof(tokenCredential));
+            }
+
+            return new DefaultStorageServiceClientProvider<TableServiceClient, TableClientOptions>(
+                o => new TableServiceClient(serviceUri, tokenCredential, o),
+                optionsFactory,
+                tokenCredential);
         }
 
         #endregion
+
+        internal static TOptions CreateFreshOptions<TClient, TOptions>(this IStorageServiceClientProvider<TClient, TOptions> provider)
+            where TOptions : ClientOptions
+        {
+            return provider is DefaultStorageServiceClientProvider<TClient, TOptions> defaults
+                ? defaults.CreateFreshOptions()
+                : provider.CreateOptions();
+        }
 
         static Uri CreateDefaultServiceUri(string accountName, string service)
         {

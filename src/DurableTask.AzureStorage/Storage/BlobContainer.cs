@@ -44,7 +44,7 @@ namespace DurableTask.AzureStorage.Storage
             return this.azureStorageClient.GetBlobReference(this.containerName, fullBlobName);
         }
 
-        public async Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
         {
             // TODO: Any encryption scope?
             // If we received null, then the response must have been a 409 (Conflict) and the container must already exist
@@ -57,7 +57,9 @@ namespace DurableTask.AzureStorage.Storage
             return await this.blobContainerClient.ExistsAsync(cancellationToken).DecorateFailure();
         }
 
-        public async Task<bool> DeleteIfExistsAsync(string? appLeaseId = null, CancellationToken cancellationToken = default)
+        public async virtual Task<bool> DeleteIfExistsAsync(
+            string? appLeaseId = null,
+            CancellationToken cancellationToken = default)
         {
             BlobRequestConditions? conditions = null;
             if (appLeaseId != null)
@@ -71,7 +73,8 @@ namespace DurableTask.AzureStorage.Storage
         public AsyncPageable<Blob> ListBlobsAsync(string? prefix = null, CancellationToken cancellationToken = default)
         {
             // GetBlobsAsync will return directories if hierarchical namespace (HNS) is enabled,
-            // so we must filter them out by checking for a special piece of metadata called "hdi_isfolder"
+            // so we must filter them out by checking for a special piece of metadata called "hdi_isfolder".
+
             return this.blobContainerClient
                 .GetBlobsAsync(BlobTraits.Metadata, BlobStates.None, prefix, cancellationToken)
                 .DecorateFailure()
@@ -80,7 +83,10 @@ namespace DurableTask.AzureStorage.Storage
                     .Select(b => this.GetBlobReference(b.Name)));
         }
 
-        public async Task<string> AcquireLeaseAsync(TimeSpan leaseInterval, string leaseId, CancellationToken cancellationToken = default)
+        public async virtual Task<string> AcquireLeaseAsync(
+            TimeSpan leaseInterval,
+            string leaseId,
+            CancellationToken cancellationToken = default)
         {
             BlobLease lease = await this.blobContainerClient
                 .GetBlobLeaseClient(leaseId)
@@ -90,7 +96,10 @@ namespace DurableTask.AzureStorage.Storage
             return lease.LeaseId;
         }
 
-        public async Task<string> ChangeLeaseAsync(string proposedLeaseId, string currentLeaseId, CancellationToken cancellationToken = default)
+        public async virtual Task<string> ChangeLeaseAsync(
+            string proposedLeaseId,
+            string currentLeaseId,
+            CancellationToken cancellationToken = default)
         {
             BlobLease lease = await this.blobContainerClient
                 .GetBlobLeaseClient(currentLeaseId)
@@ -100,9 +109,11 @@ namespace DurableTask.AzureStorage.Storage
             return lease.LeaseId;
         }
 
-        public Task RenewLeaseAsync(string leaseId, CancellationToken cancellationToken = default)
+        public async virtual Task RenewLeaseAsync(
+            string leaseId,
+            CancellationToken cancellationToken = default)
         {
-            return this.blobContainerClient
+            await this.blobContainerClient
                 .GetBlobLeaseClient(leaseId)
                 .RenewAsync(cancellationToken: cancellationToken)
                 .DecorateFailure();
