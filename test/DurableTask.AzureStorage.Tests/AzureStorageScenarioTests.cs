@@ -1505,6 +1505,173 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [TestMethod]
+        public async Task TerminatePurgedOrchestrationDoesNotRetryForever()
+        {
+            AzureStorageOrchestrationService service = null;
+            bool serviceStarted = false;
+            string instanceId = Guid.NewGuid().ToString();
+            string executionId = Guid.NewGuid().ToString();
+            var settings = new AzureStorageOrchestrationServiceSettings
+            {
+                PartitionCount = 1,
+                StorageAccountClientProvider = new StorageAccountClientProvider(TestHelpers.GetTestStorageAccountConnectionString()),
+                TaskHubName = "PurgedTermination" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                ExtendedSessionsEnabled = false,
+                ControlQueueVisibilityTimeout = TimeSpan.FromSeconds(5),
+                UseAppLease = false,
+            };
+
+            try
+            {
+                service = new AzureStorageOrchestrationService(settings);
+                await service.CreateAsync();
+
+                var executionStartedEvent = new ExecutionStartedEvent(-1, string.Empty)
+                {
+                    Name = "orchestration",
+                    Version = string.Empty,
+                    OrchestrationInstance = new OrchestrationInstance
+                    {
+                        InstanceId = instanceId,
+                        ExecutionId = executionId,
+                    },
+                };
+                Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(executionStartedEvent, null, null));
+                Assert.AreEqual(
+                    OrchestrationStatus.Pending,
+                    (await service.TrackingStore.FetchInstanceStatusAsync(instanceId)).State.OrchestrationStatus);
+
+                // Enqueue the termination through the public API while the control queue is not yet being processed.
+                var controlQueue = service.AllControlQueues.Single();
+                await service.ForceTerminateTaskOrchestrationAsync(instanceId, "terminate");
+                Assert.AreEqual(1, await controlQueue.InnerQueue.GetApproximateMessagesCountAsync());
+
+                await service.TrackingStore.PurgeInstanceHistoryAsync(instanceId);
+                Assert.IsNull(await service.TrackingStore.FetchInstanceStatusAsync(instanceId));
+
+                await service.StartAsync();
+                serviceStarted = true;
+                using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30)))
+                {
+                    TaskOrchestrationWorkItem workItem = await service.LockNextTaskOrchestrationWorkItemAsync(
+                        TimeSpan.FromSeconds(30),
+                        timeout.Token);
+                    Assert.IsNull(workItem);
+                }
+
+                Assert.AreEqual(
+                    0,
+                    await controlQueue.InnerQueue.GetApproximateMessagesCountAsync(),
+                    "A termination message for a purged instance should be deleted, not redelivered.");
+            }
+            finally
+            {
+                if (serviceStarted)
+                {
+                    await service.StopAsync(isForced: true);
+                }
+
+                if (service != null)
+                {
+                    await service.DeleteAsync();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Covers a purge that races a termination update: the instance row exists when
+        /// <see cref="AzureTableTrackingStore.UpdateStatusForTerminationAsync"/> checks for it but is purged before the
+        /// merge. The update must complete without throwing (so the termination message is acknowledged), must not
+        /// recreate the row, and must delete the blob it uploaded for an oversized termination reason.
+        /// </summary>
+        [TestMethod]
+        public async Task TerminationRacingPurgeDeletesUploadedBlobs()
+        {
+            AzureStorageOrchestrationServiceSettings settings = TestHelpers.GetTestAzureStorageOrchestrationServiceSettings(enableExtendedSessions: false);
+            settings.TaskHubName = "PurgeRace" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            string largeMessageContainerName = $"{settings.TaskHubName}-largemessages".ToLowerInvariant();
+
+            var azureStorageClient = new AzureStorageClient(settings);
+            var messageManager = new MessageManager(settings, azureStorageClient, largeMessageContainerName);
+            var trackingStore = new PurgeAfterExistenceCheckTrackingStore(azureStorageClient, messageManager);
+
+            try
+            {
+                await trackingStore.CreateAsync();
+
+                string instanceId = Guid.NewGuid().ToString("N");
+                var executionStartedEvent = new ExecutionStartedEvent(-1, string.Empty)
+                {
+                    Name = "orchestration",
+                    Version = string.Empty,
+                    OrchestrationInstance = new OrchestrationInstance
+                    {
+                        InstanceId = instanceId,
+                        ExecutionId = Guid.NewGuid().ToString("N"),
+                    },
+                };
+                Assert.IsTrue(await trackingStore.SetNewExecutionAsync(executionStartedEvent, null, null));
+
+                // Large enough to exceed the table property limit, so the reason is uploaded to a blob before the merge.
+                string oversizedReason = new string('x', 64 * 1024);
+
+                // Without a purge, the same update keeps its blob. This shows the race assertion below is not vacuous.
+                string controlInstanceId = Guid.NewGuid().ToString("N");
+                executionStartedEvent.OrchestrationInstance = new OrchestrationInstance
+                {
+                    InstanceId = controlInstanceId,
+                    ExecutionId = Guid.NewGuid().ToString("N"),
+                };
+                Assert.IsTrue(await trackingStore.SetNewExecutionAsync(executionStartedEvent, null, null));
+                await trackingStore.UpdateStatusForTerminationAsync(controlInstanceId, new ExecutionTerminatedEvent(-1, oversizedReason));
+                Assert.AreEqual(1, await this.GetBlobCount(largeMessageContainerName, controlInstanceId));
+
+                trackingStore.PurgeAfterNextExistenceCheck = true;
+
+                await trackingStore.UpdateStatusForTerminationAsync(instanceId, new ExecutionTerminatedEvent(-1, oversizedReason));
+
+                Assert.IsFalse(trackingStore.PurgeAfterNextExistenceCheck, "The instance should be purged after the existence check.");
+                Assert.IsNull(await trackingStore.FetchInstanceStatusAsync(instanceId), "A purged instance row must not be recreated.");
+                Assert.AreEqual(
+                    0,
+                    await this.GetBlobCount(largeMessageContainerName, instanceId),
+                    "The blob uploaded for the termination reason should be deleted when the instance was purged.");
+            }
+            finally
+            {
+                await trackingStore.DeleteAsync();
+                await messageManager.DeleteContainerAsync();
+            }
+        }
+
+        /// <summary>
+        /// Purges the instance right after the next single-instance existence check, to simulate a purge that runs
+        /// between that check and a subsequent write.
+        /// </summary>
+        class PurgeAfterExistenceCheckTrackingStore : AzureTableTrackingStore
+        {
+            public PurgeAfterExistenceCheckTrackingStore(AzureStorageClient azureStorageClient, MessageManager messageManager)
+                : base(azureStorageClient, messageManager)
+            {
+            }
+
+            public bool PurgeAfterNextExistenceCheck { get; set; }
+
+            public override async Task<InstanceStatus> FetchInstanceStatusAsync(string instanceId, CancellationToken cancellationToken = default)
+            {
+                InstanceStatus status = await base.FetchInstanceStatusAsync(instanceId, cancellationToken);
+                if (this.PurgeAfterNextExistenceCheck)
+                {
+                    this.PurgeAfterNextExistenceCheck = false;
+                    Assert.IsNotNull(status, "The instance should exist before it is purged.");
+                    await this.PurgeInstanceHistoryAsync(instanceId, cancellationToken);
+                }
+
+                return status;
+            }
+        }
+
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]

@@ -931,6 +931,15 @@ namespace DurableTask.AzureStorage.Tracking
             ExecutionTerminatedEvent executionTerminatedEvent,
             CancellationToken cancellationToken = default)
         {
+            // A terminate message can outlive the instance row if the instance is
+            // purged before the message is processed. In that case there is no
+            // status to update, and retrying the message would keep it on the
+            // control queue indefinitely.
+            if (await this.FetchInstanceStatusAsync(instanceId, cancellationToken) == null)
+            {
+                return;
+            }
+
             string sanitizedInstanceId = KeySanitation.EscapePartitionKey(instanceId);
             TableEntity instanceEntity = new TableEntity(sanitizedInstanceId, "")
             {
@@ -943,10 +952,37 @@ namespace DurableTask.AzureStorage.Tracking
 
             // Setting addBlobPropertyName to false ensures that the blob URL is saved as the "Output" of the instance entity, which is the expected behavior
             // for large orchestration outputs.
-            await this.CompressLargeMessageAsync(instanceEntity, listOfBlobs: null, cancellationToken: cancellationToken, addBlobPropertyName: false);
+            var largeMessageBlobs = new List<string>();
+            await this.CompressLargeMessageAsync(instanceEntity, largeMessageBlobs, cancellationToken, addBlobPropertyName: false);
 
             Stopwatch stopwatch = Stopwatch.StartNew();
-            await this.InstancesTable.MergeEntityAsync(instanceEntity, ETag.All, cancellationToken);
+            try
+            {
+                await this.InstancesTable.MergeEntityAsync(instanceEntity, ETag.All, cancellationToken);
+            }
+            catch (DurableTaskStorageException e) when (
+                e.HttpStatusCode == (int)HttpStatusCode.NotFound &&
+                e.ErrorCode == "ResourceNotFound")
+            {
+                // The row can be purged after the existence check above. Clean up best-effort: if this throws, the
+                // retried message returns early at the existence check and the blob would never be deleted.
+                foreach (string blobName in largeMessageBlobs)
+                {
+                    try
+                    {
+                        await this.messageManager.DeleteBlobAsync(blobName, cancellationToken);
+                    }
+                    catch (Exception blobException) when (!(blobException is OperationCanceledException))
+                    {
+                        this.settings.Logger.GeneralWarning(
+                            this.storageAccountName,
+                            this.taskHubName,
+                            $"Failed to delete large message blob {blobName} for purged instance: {blobException.Message}",
+                            instanceId);
+                    }
+                }
+                return;
+            }
 
             this.settings.Logger.InstanceStatusUpdate(
                 this.storageAccountName,
