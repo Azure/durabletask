@@ -319,11 +319,13 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// Sends the messages in order.
         /// Inside an ambient transaction, the messages are split into as many sends as needed (see <see cref="SendInBatchesAsync"/>);
         /// a failure rolls back the transaction, so none of them is delivered, even if the caller catches the exception.
-        /// Outside a transaction, the messages are sent in a single atomic send: either all of them are accepted or none is.
+        /// Outside a transaction, the messages are sent in a single atomic send: the broker accepts either all of them or none.
+        /// A definite rejection means none was delivered, but a timeout, a communication failure or a cancellation leaves
+        /// the outcome unknown, since the broker may have accepted all of them.
         /// </summary>
         /// <exception cref="Azure.Messaging.ServiceBus.ServiceBusException">
         /// Outside a transaction, with reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/>
-        /// when the messages do not fit in a single send. Nothing is sent in that case.
+        /// when the messages do not fit in a single send. This is a definite rejection: nothing is sent.
         /// </exception>
         public static async Task SendAsync(
             Azure.Messaging.ServiceBus.ServiceBusSender sender,
@@ -507,9 +509,17 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// Sends the messages in order.
         /// Inside an ambient transaction, they are split into multiple sends if they do not fit in a single batch,
         /// and a failure rolls back the transaction, so none of them is delivered.
-        /// Outside a transaction, they are sent in a single atomic send: if it fails, none of them was delivered
-        /// and the whole list can be retried. If they do not fit in a single send, a <see cref="Azure.Messaging.ServiceBus.ServiceBusException"/>
-        /// with reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/> is thrown; send them in smaller groups.
+        /// Outside a transaction, they are sent in a single atomic send: the broker accepts either all of them or none.
+        /// An exception does not always tell which one happened:
+        /// <list type="bullet">
+        /// <item>A definite rejection, such as a <see cref="Azure.Messaging.ServiceBus.ServiceBusException"/> with reason
+        /// <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/> (thrown when they do not fit in a single send),
+        /// means none was delivered: the list can be retried once the cause is fixed, e.g. by sending the messages in smaller groups.</item>
+        /// <item>A timeout (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceTimeout"/>), a communication failure
+        /// (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceCommunicationProblem"/>) or a cancellation leaves the outcome unknown:
+        /// the broker may have accepted all of them, so retrying the list can duplicate them, unless the entity uses duplicate detection
+        /// and the messages have stable message IDs.</item>
+        /// </list>
         /// </summary>
         public async Task SendAsync(IEnumerable<Message> messageList)
         {
@@ -579,8 +589,17 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// Sends the messages in order.
         /// Inside an ambient transaction, they are split into multiple sends if they do not fit in a single batch,
         /// and a failure rolls back the transaction, so none of them is delivered.
-        /// Outside a transaction, they are sent in a single atomic send, as before: if it fails, none of them was delivered
-        /// and the whole list can be retried.
+        /// Outside a transaction, they are sent in a single atomic send, as before: the broker accepts either all of them or none.
+        /// An exception does not always tell which one happened:
+        /// <list type="bullet">
+        /// <item>A definite rejection, such as a <see cref="Azure.Messaging.ServiceBus.ServiceBusException"/> with reason
+        /// <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/>, means none was delivered:
+        /// the list can be retried once the cause is fixed.</item>
+        /// <item>A timeout (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceTimeout"/>), a communication failure
+        /// (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceCommunicationProblem"/>) or a cancellation leaves the outcome unknown:
+        /// the broker may have accepted all of them, so retrying the list can duplicate them, unless the entity uses duplicate detection
+        /// and the messages have stable message IDs.</item>
+        /// </list>
         /// </summary>
         public async Task SendAsync(List<Message> messageList)
         {

@@ -113,11 +113,11 @@ namespace DurableTask.ServiceBus.Tests
         }
 
         /// <summary>
-        /// Creates a service on the test task hub without an instance store or a blob store, so it uses only the Service Bus queues.
+        /// Creates a service on the given task hub without an instance store or a blob store, so it uses only the Service Bus queues.
         /// </summary>
-        public static ServiceBusOrchestrationService CreateOrchestrationServiceWithoutStores(ServiceBusOrchestrationServiceSettings settings)
+        public static ServiceBusOrchestrationService CreateOrchestrationServiceWithoutStores(string hubName, ServiceBusOrchestrationServiceSettings settings)
         {
-            return new ServiceBusOrchestrationService(ServiceBusConnectionString, TaskHubName, null, null, settings);
+            return new ServiceBusOrchestrationService(ServiceBusConnectionString, hubName, null, null, settings);
         }
 
         /// <summary>
@@ -128,9 +128,9 @@ namespace DurableTask.ServiceBus.Tests
             return new Azure.Messaging.ServiceBus.ServiceBusClient(ServiceBusConnectionString);
         }
 
-        public static string GetWorkerEntityName()
+        public static string GetWorkerEntityName(string hubName)
         {
-            return string.Format(ServiceBusConstants.WorkerEndpointFormat, TaskHubName);
+            return string.Format(ServiceBusConstants.WorkerEndpointFormat, hubName);
         }
 
         public static AzureTableInstanceStore CreateAzureTableInstanceStore()

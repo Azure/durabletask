@@ -44,15 +44,21 @@ namespace DurableTask.ServiceBus.Tests
         const long MaxBatchSizeInBytes = 32 * 1024;
         const int RolledBackMessageCount = 3;
 
+        const int PeekPageSize = 10;
+
         static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(30);
 
+        string hubName;
         ServiceBusOrchestrationService service;
 
         [TestInitialize]
         public async Task TestInitialize()
         {
+            // A hub of its own, so that runs in parallel (e.g. one per target framework) do not recreate, delete or consume each other's queues.
+            this.hubName = "rollback-" + Guid.NewGuid().ToString("N");
+
             // No instance store, so the only entities are the orchestrator and worker queues, and no dispatcher consumes them.
-            this.service = TestHelpers.CreateOrchestrationServiceWithoutStores(new ServiceBusOrchestrationServiceSettings());
+            this.service = TestHelpers.CreateOrchestrationServiceWithoutStores(this.hubName, new ServiceBusOrchestrationServiceSettings());
             await this.service.CreateAsync(true);
             await this.service.StartAsync();
         }
@@ -139,7 +145,7 @@ namespace DurableTask.ServiceBus.Tests
             await this.service.AbandonTaskOrchestrationWorkItemAsync(second);
 
             // No outbound message of the failed completion is visible; only the committed one is in the worker queue.
-            List<string> workerBodies = await PeekWorkerQueueBodiesAsync();
+            List<string> workerBodies = await this.PeekAllWorkerQueueBodiesAsync();
             Assert.AreEqual(1, workerBodies.Count, "Only the message of the committed completion should be in the worker queue.");
             StringAssert.Contains(workerBodies[0], CommittedInput);
             Assert.IsFalse(
@@ -196,14 +202,27 @@ namespace DurableTask.ServiceBus.Tests
                 .ToList();
         }
 
-        static async Task<List<string>> PeekWorkerQueueBodiesAsync()
+        async Task<List<string>> PeekAllWorkerQueueBodiesAsync()
         {
             ServiceBusClient client = TestHelpers.CreateServiceBusClient();
             try
             {
-                ServiceBusReceiver receiver = client.CreateReceiver(TestHelpers.GetWorkerEntityName());
-                IReadOnlyList<ServiceBusReceivedMessage> messages = await receiver.PeekMessagesAsync(RolledBackMessageCount + 10);
-                return messages.Select(m => Encoding.UTF8.GetString(m.Body.ToArray())).ToList();
+                ServiceBusReceiver receiver = client.CreateReceiver(TestHelpers.GetWorkerEntityName(this.hubName));
+                var bodies = new List<string>();
+
+                // A peek can return fewer messages than requested even when more are available, so read until a page is empty.
+                long fromSequenceNumber = 0;
+                while (true)
+                {
+                    IReadOnlyList<ServiceBusReceivedMessage> page = await receiver.PeekMessagesAsync(PeekPageSize, fromSequenceNumber);
+                    if (page.Count == 0)
+                    {
+                        return bodies;
+                    }
+
+                    bodies.AddRange(page.Select(m => Encoding.UTF8.GetString(m.Body.ToArray())));
+                    fromSequenceNumber = page[page.Count - 1].SequenceNumber + 1;
+                }
             }
             finally
             {
