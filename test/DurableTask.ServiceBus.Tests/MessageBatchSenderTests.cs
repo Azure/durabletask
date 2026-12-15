@@ -169,8 +169,7 @@ namespace DurableTask.ServiceBus.Tests
 
             using (var traces = new TraceCapture())
             {
-                ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                    () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+                ServiceBusException exception = await SendInTransactionExpectingAbortAsync<ServiceBusException>(sender, messages);
 
                 Assert.AreSame(sender.LastFailure, exception, "The original send exception must be rethrown.");
                 CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends);
@@ -207,8 +206,7 @@ namespace DurableTask.ServiceBus.Tests
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes, maxMessageSizeInBytes: 20 * BytesPerUnit);
             var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("huge", 21) };
 
-            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+            ServiceBusException exception = await SendInTransactionExpectingAbortAsync<ServiceBusException>(sender, messages);
 
             Assert.AreEqual(ServiceBusFailureReason.MessageSizeExceeded, exception.Reason);
             CollectionAssert.AreEqual(new[] { "batch:m0" }, sender.Sends);
@@ -220,8 +218,7 @@ namespace DurableTask.ServiceBus.Tests
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnBatchSend = 2 };
             List<ServiceBusMessage> messages = CreateMessages(5, 4);
 
-            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+            ServiceBusException exception = await SendInTransactionExpectingAbortAsync<ServiceBusException>(sender, messages);
 
             Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
             CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends, "No send must happen after the failed one.");
@@ -233,8 +230,7 @@ namespace DurableTask.ServiceBus.Tests
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnBatchCreate = 2 };
             List<ServiceBusMessage> messages = CreateMessages(5, 4);
 
-            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+            ServiceBusException exception = await SendInTransactionExpectingAbortAsync<ServiceBusException>(sender, messages);
 
             Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
             CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends);
@@ -246,11 +242,33 @@ namespace DurableTask.ServiceBus.Tests
             var sender = new FakeServiceBusSender(MaxBatchSizeInBytes) { FailOnSendAlone = true };
             var messages = new List<ServiceBusMessage> { CreateMessage("m0", 4), CreateMessage("big", 11), CreateMessage("m2", 4) };
 
-            ServiceBusException exception = await Assert.ThrowsExceptionAsync<ServiceBusException>(
-                () => MessageBatchSender.SendInBatchesAsync(sender, messages));
+            ServiceBusException exception = await SendInTransactionExpectingAbortAsync<ServiceBusException>(sender, messages);
 
             Assert.AreEqual(ServiceBusFailureReason.ServiceCommunicationProblem, exception.Reason);
             CollectionAssert.AreEqual(new[] { "batch:m0" }, sender.Sends);
+        }
+
+        [TestMethod]
+        public async Task EnumerationFailureAfterFirstBatchCannotBeCommittedByCaller()
+        {
+            var sender = new FakeServiceBusSender(MaxBatchSizeInBytes);
+
+            var scope = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled);
+            try
+            {
+                await SendInTransactionExpectingAbortAsync<InvalidOperationException>(sender, MessagesThenFailure(CreateMessages(3, 4)));
+                CollectionAssert.AreEqual(new[] { "batch:m0,m1" }, sender.Sends);
+
+                // A caller that catches the failure and completes its scope must not commit the batch already sent.
+                scope.Complete();
+            }
+            catch
+            {
+                scope.Dispose();
+                throw;
+            }
+
+            Assert.ThrowsException<TransactionAbortedException>(() => scope.Dispose());
         }
 
         [TestMethod]
@@ -274,6 +292,8 @@ namespace DurableTask.ServiceBus.Tests
             using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
             {
                 await messageSender.SendAsync(messages.Select(m => (Message)m));
+                Assert.AreEqual(TransactionStatus.Active, Transaction.Current.TransactionInformation.Status,
+                    "A successful send must leave the ambient transaction committable.");
             }
 
             Assert.AreEqual(3, sender.SentBatches.Count);
@@ -442,6 +462,35 @@ namespace DurableTask.ServiceBus.Tests
         static List<string> Ids(IEnumerable<ServiceBusMessage> messages)
         {
             return messages.Select(m => m.MessageId).ToList();
+        }
+
+        /// <summary>
+        /// Sends through <see cref="MessageBatchSender.SendAsync"/> inside an ambient transaction, expects it to fail,
+        /// and checks that the transaction is already aborted when the caller catches the exception.
+        /// </summary>
+        static async Task<TException> SendInTransactionExpectingAbortAsync<TException>(
+            ServiceBusSender sender,
+            IEnumerable<ServiceBusMessage> messages)
+            where TException : Exception
+        {
+            using (Transaction.Current == null ? new TransactionScope(TransactionScopeAsyncFlowOption.Enabled) : null)
+            {
+                TException exception = await Assert.ThrowsExceptionAsync<TException>(
+                    () => MessageBatchSender.SendAsync(sender, messages));
+                Assert.AreEqual(TransactionStatus.Aborted, Transaction.Current.TransactionInformation.Status,
+                    "A caught send failure must abort the ambient transaction.");
+                return exception;
+            }
+        }
+
+        static IEnumerable<ServiceBusMessage> MessagesThenFailure(IEnumerable<ServiceBusMessage> messages)
+        {
+            foreach (ServiceBusMessage message in messages)
+            {
+                yield return message;
+            }
+
+            throw new InvalidOperationException("Simulated enumeration failure.");
         }
 
         static T CreateWithSender<T>(ServiceBusSender sender)
