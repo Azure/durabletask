@@ -316,12 +316,45 @@ namespace DurableTask.ServiceBus.Common.Abstraction
     internal static class MessageBatchSender
     {
         /// <summary>
+        /// Sends the messages in order.
+        /// Inside an ambient transaction, the messages are split into as many sends as needed (see <see cref="SendInBatchesAsync"/>);
+        /// a failure rolls back the transaction, so none of them is delivered.
+        /// Outside a transaction, the messages are sent in a single atomic send: either all of them are accepted or none is.
+        /// </summary>
+        /// <exception cref="Azure.Messaging.ServiceBus.ServiceBusException">
+        /// Outside a transaction, with reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/>
+        /// when the messages do not fit in a single send. Nothing is sent in that case.
+        /// </exception>
+        public static Task SendAsync(
+            Azure.Messaging.ServiceBus.ServiceBusSender sender,
+            IEnumerable<Azure.Messaging.ServiceBus.ServiceBusMessage> messages)
+        {
+            // Splitting is only safe when a transaction can undo the sends that already succeeded.
+            return System.Transactions.Transaction.Current != null
+                ? SendInBatchesAsync(sender, messages)
+                : SendAtomicallyAsync(sender, messages);
+        }
+
+        static async Task SendAtomicallyAsync(
+            Azure.Messaging.ServiceBus.ServiceBusSender sender,
+            IEnumerable<Azure.Messaging.ServiceBus.ServiceBusMessage> messages)
+        {
+            List<Azure.Messaging.ServiceBus.ServiceBusMessage> messageList = messages.ToList();
+            if (messageList.Count == 0)
+            {
+                return;
+            }
+
+            await sender.SendMessagesAsync(messageList);
+        }
+
+        /// <summary>
         /// Sends the messages in order, using as many batches as needed to respect the maximum batch size.
         /// A message that does not fit even in an empty batch is sent on its own, so it is checked against the
         /// entity's maximum message size instead, which can be larger than the batch limit (e.g. Premium large messages).
-        /// When called within an ambient transaction, all sends are part of the same transaction.
+        /// Only call this within an ambient transaction: without one, a failure leaves the earlier sends delivered.
         /// </summary>
-        public static async Task SendInBatchesAsync(
+        internal static async Task SendInBatchesAsync(
             Azure.Messaging.ServiceBus.ServiceBusSender sender,
             IEnumerable<Azure.Messaging.ServiceBus.ServiceBusMessage> messages)
         {
@@ -361,12 +394,12 @@ namespace DurableTask.ServiceBus.Common.Abstraction
                         }
                     }
 
-                    string description = DescribeMessage(message, position);
+                    int alonePosition = position;
                     long maxBatchSizeInBytes = batch.MaxSizeInBytes;
                     TraceHelper.Trace(
                         TraceEventType.Information,
                         "MessageBatchSender-SendInBatchesAsync-SendingAlone",
-                        () => $"{description} for '{sender.EntityPath}' does not fit in a batch " +
+                        () => $"{DescribeMessage(message, alonePosition)} for '{sender.EntityPath}' does not fit in a batch " +
                               $"(maximum batch size: {maxBatchSizeInBytes} bytes) and is sent on its own.");
                     await sender.SendMessageAsync(message);
                     sendCount++;
@@ -382,14 +415,17 @@ namespace DurableTask.ServiceBus.Common.Abstraction
             }
             catch (Exception exception) when (sendCount > 0)
             {
-                int sends = sendCount, sent = messagesSent;
-                string processing = current != null ? DescribeMessage(current, position) : "no message";
+                int sends = sendCount, sent = messagesSent, failedPosition = position;
+                Azure.Messaging.ServiceBus.ServiceBusMessage failedMessage = current;
+
+                // The message is built lazily by TraceHelper, which also guards it, so tracing cannot replace the original exception.
                 TraceHelper.Trace(
                     TraceEventType.Warning,
                     "MessageBatchSender-SendInBatchesAsync-PartialSend",
                     () => $"Sending to '{sender.EntityPath}' failed after the first {sent} message(s) (positions 0-{sent - 1}) " +
-                          $"were sent in {sends} send(s), while processing {processing}. " +
-                          $"Unless an ambient transaction rolls back, those messages remain sent. Error: {exception.Message}");
+                          $"were sent in {sends} send(s), while processing " +
+                          $"{(failedMessage != null ? DescribeMessage(failedMessage, failedPosition) : "no message")}. " +
+                          $"If the ambient transaction rolls back, none of them is delivered. Error: {exception.Message}");
                 throw;
             }
             finally
@@ -406,10 +442,31 @@ namespace DurableTask.ServiceBus.Common.Abstraction
             }
         }
 
-        static string DescribeMessage(Azure.Messaging.ServiceBus.ServiceBusMessage message, int position)
+        internal static string DescribeMessage(Azure.Messaging.ServiceBus.ServiceBusMessage message, int position)
         {
-            return $"Message at position {position} (MessageId: '{message.MessageId}', SessionId: '{message.SessionId}', " +
-                   $"{message.Body.ToMemory().Length} body bytes)";
+            long? bodySize = GetDataBodySizeInBytes(message);
+            string size = bodySize.HasValue ? $", {bodySize.Value} body bytes" : string.Empty;
+            return $"Message at position {position} (MessageId: '{message.MessageId}', SessionId: '{message.SessionId}'{size})";
+        }
+
+        /// <summary>
+        /// Returns the body size for AMQP data bodies, or null for value and sequence bodies,
+        /// for which <see cref="Azure.Messaging.ServiceBus.ServiceBusMessage.Body"/> throws.
+        /// </summary>
+        internal static long? GetDataBodySizeInBytes(Azure.Messaging.ServiceBus.ServiceBusMessage message)
+        {
+            if (!message.GetRawAmqpMessage().Body.TryGetData(out IEnumerable<ReadOnlyMemory<byte>> data))
+            {
+                return null;
+            }
+
+            long size = 0;
+            foreach (ReadOnlyMemory<byte> segment in data)
+            {
+                size += segment.Length;
+            }
+
+            return size;
         }
     }
 
@@ -434,11 +491,16 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         }
 
         /// <summary>
-        /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
+        /// Sends the messages in order.
+        /// Inside an ambient transaction, they are split into multiple sends if they do not fit in a single batch,
+        /// and a failure rolls back the transaction, so none of them is delivered.
+        /// Outside a transaction, they are sent in a single atomic send: if it fails, none of them was delivered
+        /// and the whole list can be retried. If they do not fit in a single send, a <see cref="Azure.Messaging.ServiceBus.ServiceBusException"/>
+        /// with reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/> is thrown; send them in smaller groups.
         /// </summary>
         public async Task SendAsync(IEnumerable<Message> messageList)
         {
-            await MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
+            await MessageBatchSender.SendAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task CloseAsync()
@@ -501,11 +563,15 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         }
 
         /// <summary>
-        /// Sends the messages, splitting them into multiple batches if they do not fit in a single one.
+        /// Sends the messages in order.
+        /// Inside an ambient transaction, they are split into multiple sends if they do not fit in a single batch,
+        /// and a failure rolls back the transaction, so none of them is delivered.
+        /// Outside a transaction, they are sent in a single atomic send, as before: if it fails, none of them was delivered
+        /// and the whole list can be retried.
         /// </summary>
         public async Task SendAsync(List<Message> messageList)
         {
-            await MessageBatchSender.SendInBatchesAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
+            await MessageBatchSender.SendAsync(sender, messageList.Select(m => (Azure.Messaging.ServiceBus.ServiceBusMessage)m));
         }
 
         public async Task SendAsync(Message message)
