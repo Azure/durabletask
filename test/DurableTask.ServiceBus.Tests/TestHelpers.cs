@@ -112,6 +112,27 @@ namespace DurableTask.ServiceBus.Tests
             return service;
         }
 
+        /// <summary>
+        /// Creates a service on the test task hub without an instance store or a blob store, so it uses only the Service Bus queues.
+        /// </summary>
+        public static ServiceBusOrchestrationService CreateOrchestrationServiceWithoutStores(ServiceBusOrchestrationServiceSettings settings)
+        {
+            return new ServiceBusOrchestrationService(ServiceBusConnectionString, TaskHubName, null, null, settings);
+        }
+
+        /// <summary>
+        /// Creates an SDK client for the test namespace, to inspect the task hub queues directly.
+        /// </summary>
+        public static Azure.Messaging.ServiceBus.ServiceBusClient CreateServiceBusClient()
+        {
+            return new Azure.Messaging.ServiceBus.ServiceBusClient(ServiceBusConnectionString);
+        }
+
+        public static string GetWorkerEntityName()
+        {
+            return string.Format(ServiceBusConstants.WorkerEndpointFormat, TaskHubName);
+        }
+
         public static AzureTableInstanceStore CreateAzureTableInstanceStore()
         {
             return new AzureTableInstanceStore(TaskHubName, StorageConnectionString);
