@@ -318,21 +318,33 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// <summary>
         /// Sends the messages in order.
         /// Inside an ambient transaction, the messages are split into as many sends as needed (see <see cref="SendInBatchesAsync"/>);
-        /// a failure rolls back the transaction, so none of them is delivered.
+        /// a failure rolls back the transaction, so none of them is delivered, even if the caller catches the exception.
         /// Outside a transaction, the messages are sent in a single atomic send: either all of them are accepted or none is.
         /// </summary>
         /// <exception cref="Azure.Messaging.ServiceBus.ServiceBusException">
         /// Outside a transaction, with reason <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/>
         /// when the messages do not fit in a single send. Nothing is sent in that case.
         /// </exception>
-        public static Task SendAsync(
+        public static async Task SendAsync(
             Azure.Messaging.ServiceBus.ServiceBusSender sender,
             IEnumerable<Azure.Messaging.ServiceBus.ServiceBusMessage> messages)
         {
-            // Splitting is only safe when a transaction can undo the sends that already succeeded.
-            return System.Transactions.Transaction.Current != null
-                ? SendInBatchesAsync(sender, messages)
-                : SendAtomicallyAsync(sender, messages);
+            System.Transactions.Transaction transaction = System.Transactions.Transaction.Current;
+            if (transaction == null)
+            {
+                await SendAtomicallyAsync(sender, messages);
+                return;
+            }
+
+            // Splitting is only safe when a transaction can undo the sends that already succeeded. The scope joins the
+            // ambient transaction and rolls it back if it is disposed without completing, so a caller that catches
+            // the exception cannot commit the earlier sends.
+            using (var scope = new System.Transactions.TransactionScope(
+                transaction, System.Transactions.TransactionScopeAsyncFlowOption.Enabled))
+            {
+                await SendInBatchesAsync(sender, messages);
+                scope.Complete();
+            }
         }
 
         static async Task SendAtomicallyAsync(
@@ -352,7 +364,8 @@ namespace DurableTask.ServiceBus.Common.Abstraction
         /// Sends the messages in order, using as many batches as needed to respect the maximum batch size.
         /// A message that does not fit even in an empty batch is sent on its own, so it is checked against the
         /// entity's maximum message size instead, which can be larger than the batch limit (e.g. Premium large messages).
-        /// Only call this within an ambient transaction: without one, a failure leaves the earlier sends delivered.
+        /// Only call this through <see cref="SendAsync"/>, which rolls back the ambient transaction when this fails.
+        /// Without a transaction, a failure leaves the earlier sends delivered.
         /// </summary>
         internal static async Task SendInBatchesAsync(
             Azure.Messaging.ServiceBus.ServiceBusSender sender,
@@ -425,7 +438,7 @@ namespace DurableTask.ServiceBus.Common.Abstraction
                     () => $"Sending to '{sender.EntityPath}' failed after the first {sent} message(s) (positions 0-{sent - 1}) " +
                           $"were sent in {sends} send(s), while processing " +
                           $"{(failedMessage != null ? DescribeMessage(failedMessage, failedPosition) : "no message")}. " +
-                          $"If the ambient transaction rolls back, none of them is delivered. Error: {exception.Message}");
+                          $"The ambient transaction is rolled back, so none of them is delivered. Error: {exception.Message}");
                 throw;
             }
             finally
