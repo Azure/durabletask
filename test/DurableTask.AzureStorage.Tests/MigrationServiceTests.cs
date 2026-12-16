@@ -45,11 +45,15 @@ namespace DurableTask.AzureStorage.Tests
         }
 
         [DataTestMethod]
-        [DataRow(false)]
-        [DataRow(true)]
-        public async Task StartDuringDrain_RejectsRequestsAndSkipsQueueListeners(bool hubAlreadyCreated)
+        [DataRow(false, false)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task StartDuringDrain_RejectsRequestsAndSkipsQueueListeners(
+            bool hubAlreadyCreated,
+            bool separateEntityQueue)
         {
             // 1. Keep an entity client that was created before drain.
+            this.settings.UseSeparateQueueForEntityWorkItems = separateEntityQueue;
             using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
             EntityBackendQueries entities = ((IEntityOrchestrationService)service).EntityBackendQueries!;
             if (hubAlreadyCreated)
@@ -63,10 +67,27 @@ namespace DurableTask.AzureStorage.Tests
             try
             {
                 Assert.IsTrue(service.IsMigrationEnding);
-                Assert.IsNull(await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, default));
-                Assert.IsNull(await service.LockNextTaskActivityWorkItem(TimeSpan.Zero, default));
 
-                // 3. Cached clients and worker callbacks must also stop.
+                // 3. New receives must make the dispatchers back off.
+                if (separateEntityQueue)
+                {
+                    IEntityOrchestrationService dispatcher = service;
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                        () => dispatcher.LockNextOrchestrationWorkItemAsync(TimeSpan.Zero, default));
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                        () => dispatcher.LockNextEntityWorkItemAsync(TimeSpan.Zero, default));
+                }
+                else
+                {
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                        () => service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, default));
+                }
+
+                OrchestrationServiceUnavailableException error = await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => service.LockNextTaskActivityWorkItem(TimeSpan.Zero, default));
+                Assert.AreEqual(10, service.GetDelayInSecondsAfterOnFetchException(error));
+
+                // 4. Cached clients and worker callbacks must also stop.
                 await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => service.CreateIfNotExistsAsync());
                 await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => entities.GetEntityAsync(new EntityId("test", "key")));
                 await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => service.GetOrchestrationHistoryAsync("instance", "execution"));
@@ -97,6 +118,12 @@ namespace DurableTask.AzureStorage.Tests
                 await TestHelpers.WaitFor(() => orchestration.IsCompleted && activity.IsCompleted, TimeSpan.FromSeconds(15));
                 Assert.IsNull(await orchestration);
                 Assert.IsNull(await activity);
+
+                // 3. The next receive must back off.
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, default));
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => service.LockNextTaskActivityWorkItem(TimeSpan.Zero, default));
             }
             finally
             {

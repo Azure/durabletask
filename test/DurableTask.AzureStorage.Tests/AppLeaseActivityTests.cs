@@ -18,6 +18,7 @@ namespace DurableTask.AzureStorage.Tests
     using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
+    using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
     using Azure.Storage.Blobs.Specialized;
@@ -219,6 +220,45 @@ namespace DurableTask.AzureStorage.Tests
             {
                 await StopAsync(owner);
                 await DeleteAndDisposeAsync(taskHubName, cleanupOwner, cleanupOwner);
+            }
+        }
+
+        [TestMethod]
+        public async Task Drain_StopsWaitingForAnotherAppsLease()
+        {
+            string taskHubName = GetTaskHubName();
+            Guid migrationId = Guid.NewGuid();
+            AzureStorageOrchestrationServiceSettings settings = CreateSettings(taskHubName, "SecondaryApp", useAppLease: true);
+            settings.AppLeaseOptions.AcquireInterval = TimeSpan.FromMinutes(5);
+            AzureStorageOrchestrationService owner = CreateService(taskHubName, "PrimaryApp", useAppLease: true);
+            AzureStorageOrchestrationService passive = new(settings, migrationId);
+            await TestHelpers.CreateMigrationControlAsync(settings, migrationId);
+            try
+            {
+                // 1. Keep the lease on another app while this worker tries to acquire it.
+                await owner.CreateAsync();
+                await owner.StartAsync();
+                await WaitForOwnerAsync(owner);
+                await passive.StartAsync();
+                FieldInfo field = typeof(AppLeaseManager).GetField("acquireTask", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.IsNotNull(field);
+                Task acquisition = (Task)field.GetValue(GetAppLeaseManager(passive));
+                Assert.IsFalse(acquisition.IsCompleted);
+
+                // 2. Drain must stop acquisition before the worker shuts down.
+                await TestHelpers.BeginMigrationDrainAsync(settings, migrationId);
+                await TestHelpers.WaitFor(() => acquisition.IsCompleted, TestTimeout);
+                await acquisition;
+                Assert.IsTrue(passive.IsMigrationEnding);
+                Assert.IsFalse(passive.OwnedControlQueues.Any());
+            }
+            finally
+            {
+                await StopAsync(passive);
+                await StopAsync(owner);
+                await DeleteAndDisposeAsync(taskHubName, owner, passive, owner);
+                TableClient control = new(TestHelpers.GetTestStorageAccountConnectionString(), taskHubName + "MigrationCtrl");
+                await control.DeleteAsync();
             }
         }
 
