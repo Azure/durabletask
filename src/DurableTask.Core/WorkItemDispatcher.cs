@@ -164,7 +164,16 @@ namespace DurableTask.Core
         /// Stops the work item dispatcher with optional forced flag
         /// </summary>
         /// <param name="forced">Flag indicating whether to stop gracefully and wait for work item completion or just stop immediately</param>
-        public async Task StopAsync(bool forced)
+        public Task StopAsync(bool forced)
+        {
+            return this.StopAsync(forced, CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Stops the work item dispatcher. A graceful stop waits for in-flight work, and stops waiting early
+        /// when <paramref name="deadline"/> is canceled, so the caller can finish with a forced stop.
+        /// </summary>
+        internal async Task StopAsync(bool forced, CancellationToken deadline)
         {
             if (!this.isStarted)
             {
@@ -190,7 +199,15 @@ namespace DurableTask.Core
                     {
                         this.LogHelper.DispatchersStopping(this.name, this.id, this.concurrentWorkItemCount, this.activeFetchers);
                         TraceHelper.Trace(TraceEventType.Information, "WorkItemDispatcherStop-Waiting", $"WorkItemDispatcher('{this.name}') waiting to stop. Id {this.id}. WorkItemCount: {this.concurrentWorkItemCount}, ActiveFetchers: {this.activeFetchers}");
-                        await Task.Delay(1000);
+                        try
+                        {
+                            await Task.Delay(1000, deadline);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            TraceHelper.Trace(TraceEventType.Warning, "WorkItemDispatcherStop-Deadline", $"WorkItemDispatcher('{this.name}') shutdown deadline reached; stopping without waiting. Id {this.id}.");
+                            break;
+                        }
                     }
                 }
 

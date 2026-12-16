@@ -1,4 +1,4 @@
-//  ----------------------------------------------------------------------------------
+﻿//  ----------------------------------------------------------------------------------
 //  Copyright Microsoft Corporation
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -206,8 +206,12 @@ namespace DurableTask.AzureStorage.Storage
             TokenCredential? credential = (this.tableProvider as IStorageTokenCredentialProvider)?.TokenCredential;
             if (credential != null && (this.tableKey == null || this.tableKey.ExpiresOn <= serverTime.AddMinutes(5)))
             {
-                TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(this.tableService.Uri, credential,
-                    this.tableProvider.CreateOptions(), serverTime, cancellationToken).ConfigureAwait(false);
+                TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(
+                    this.tableService.Uri,
+                    credential,
+                    this.tableProvider.CreateFreshOptions(),
+                    serverTime,
+                    cancellationToken).ConfigureAwait(false);
                 lock (this.sync)
                 {
                     this.tableKey = key;

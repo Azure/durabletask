@@ -122,9 +122,17 @@ namespace DurableTask.Core
         /// Stops the dispatcher to stop getting and processing orchestration events
         /// </summary>
         /// <param name="forced">Flag indicating whether to stop gracefully or immediately</param>
-        public async Task StopAsync(bool forced)
+        public Task StopAsync(bool forced)
         {
-            await this.dispatcher.StopAsync(forced);
+            return this.StopAsync(forced, CancellationToken.None);
+        }
+
+        /// <summary>
+        /// Stops the dispatcher; a graceful stop stops waiting for in-flight work when <paramref name="deadline"/> is canceled.
+        /// </summary>
+        internal async Task StopAsync(bool forced, CancellationToken deadline)
+        {
+            await this.dispatcher.StopAsync(forced, deadline);
         }
 
         /// <summary>

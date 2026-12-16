@@ -1136,6 +1136,18 @@ namespace DurableTask.ServiceBus
         /// <summary>
         ///    Sends a set of orchestration messages
         /// </summary>
+        /// <remarks>
+        /// Outside an ambient transaction, the messages are sent in a single atomic send: the broker accepts either all of them or none,
+        /// but an exception does not always tell which one happened.
+        /// A definite rejection means none was delivered and the same set can be retried once the cause is fixed. For example, if the messages
+        /// do not fit in a single send, a <see cref="Azure.Messaging.ServiceBus.ServiceBusException"/> with reason
+        /// <see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.MessageSizeExceeded"/> is thrown and nothing is sent; send them in smaller groups.
+        /// A timeout (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceTimeout"/>), a communication failure
+        /// (<see cref="Azure.Messaging.ServiceBus.ServiceBusFailureReason.ServiceCommunicationProblem"/>) or a cancellation leaves the outcome unknown:
+        /// the broker may have accepted all of them, so retrying the set can cause duplicates.
+        /// Only <see cref="ExecutionStartedEvent"/> messages have a stable message ID that Service Bus duplicate detection can use.
+        /// Inside an ambient transaction, the messages are split into multiple sends when needed, and a failure rolls back the transaction.
+        /// </remarks>
         /// <param name="messages">The task messages to be sent for the orchestration</param>
         public async Task SendTaskOrchestrationMessageBatchAsync(params TaskMessage[] messages)
         {

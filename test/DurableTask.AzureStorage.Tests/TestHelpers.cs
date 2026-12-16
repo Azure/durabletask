@@ -50,8 +50,8 @@ namespace DurableTask.AzureStorage.Tests
 
         public static async Task<DateTimeOffset> BeginMigrationDrainAsync(AzureStorageOrchestrationServiceSettings settings, Guid migrationId)
         {
-            var provider = settings.TrackingServiceClientProvider ?? settings.StorageAccountClientProvider!;
-            var migration = new AzureStorageMigration(provider.Table.CreateClient(provider.Table.CreateOptions()), settings.TaskHubName);
+            TrackingServiceClientProvider provider = settings.TrackingServiceClientProvider ?? settings.StorageAccountClientProvider!;
+            AzureStorageMigration migration = new(provider.Table.CreateClient(provider.Table.CreateOptions()), settings.TaskHubName);
             await CreateMigrationControlAsync(settings, migrationId);
             while (true)
             {

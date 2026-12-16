@@ -27,6 +27,7 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <remarks>
         /// The result may be modified by callers before invoking <see cref="CreateClient(TClientOptions)"/>.
+        /// Custom providers used during migration must return fresh options so that migration policies do not affect other clients.
         /// </remarks>
         /// <returns>The corresponding client options.</returns>
         TClientOptions CreateOptions();

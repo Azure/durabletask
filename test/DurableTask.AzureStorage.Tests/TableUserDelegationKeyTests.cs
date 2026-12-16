@@ -61,12 +61,19 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.AreEqual(KeyExpiry, (string?)body.Element("Expiry"));
                 return KeyResponse();
             }));
-            TableClientOptions options = Options(http);
-            options.AddPolicy(new RejectWorkloadRequestsPolicy(), HttpPipelinePosition.PerCall);
             TestCredential credential = new TestCredential();
+            IStorageServiceClientProvider<TableServiceClient, TableClientOptions> provider =
+                StorageServiceClientProvider.ForTableWithOptionsFactory(Endpoint, credential, () => Options(http));
+            TableClientOptions workloadOptions = provider.CreateOptions();
+            workloadOptions.AddPolicy(new RejectWorkloadRequestsPolicy(), HttpPipelinePosition.PerCall);
 
-            // 2. Key acquisition must not run policies that require a workload SAS.
-            TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(Endpoint, credential, options, ServerTime, default);
+            // 2. Fresh key options do not contain the workload's SAS policy.
+            TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(
+                Endpoint,
+                credential,
+                provider.CreateFreshOptions(),
+                ServerTime,
+                default);
             Assert.AreEqual(new DateTimeOffset(2030, 1, 2, 0, 15, 0, TimeSpan.Zero), key.ExpiresOn);
             Assert.AreEqual(1, requests);
             CollectionAssert.AreEqual(new[] { "https://storage.azure.com/.default" }, credential.Scopes);

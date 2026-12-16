@@ -83,6 +83,36 @@ namespace DurableTask.Core.Entities
             Queue = messages;
         }
 
+        internal void MoveLockOwnerMessagesToFront()
+        {
+            if (this.Queue == null || this.LockedBy == null)
+            {
+                return;
+            }
+
+            Queue<RequestMessage>? ownerMessages = null;
+            int queuedCount = this.Queue.Count;
+            // Visit each original request once; other callers go back on this queue.
+            for (int index = 0; index < queuedCount; index++)
+            {
+                RequestMessage message = this.Queue.Dequeue();
+                if (message.ParentInstanceId == this.LockedBy)
+                {
+                    ownerMessages ??= new Queue<RequestMessage>();
+                    ownerMessages.Enqueue(message);
+                }
+                else
+                {
+                    this.Queue.Enqueue(message);
+                }
+            }
+
+            if (ownerMessages != null)
+            {
+                this.PutBack(ownerMessages);
+            }
+        }
+
         internal bool MayDequeue()
         {
             return Queue != null

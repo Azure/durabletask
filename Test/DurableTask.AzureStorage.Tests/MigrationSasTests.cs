@@ -43,7 +43,7 @@ namespace DurableTask.AzureStorage.Tests
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             using var service = new AzureStorageOrchestrationService(storage.Settings, storage.MigrationId);
-            var client = GetPrivateField<AzureStorageClient>(service, "azureStorageClient");
+            var client = GetPrivateField<MigratingAzureStorageClient>(service, "azureStorageClient");
             try
             {
                 await client.InitializeMigrationAsync();
@@ -84,9 +84,9 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var oldClient = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var oldClient = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             Guid newMigrationId = Guid.NewGuid();
-            var newClient = new AzureStorageClient(storage.Settings, newMigrationId);
+            var newClient = new MigratingAzureStorageClient(storage.Settings, newMigrationId);
             try
             {
                 await storage.EndMigrationAsync();
@@ -96,7 +96,7 @@ namespace DurableTask.AzureStorage.Tests
                 // A delayed old host must observe its retained drain flag instead of recreating an active gate.
                 await oldClient.InitializeMigrationAsync();
                 Assert.IsTrue(oldClient.IsMigrationEnding);
-                Assert.ThrowsException<OrchestrationServiceUnavailableException>(() => oldClient.EnsureAccess());
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => oldClient.EnsureAccessAsync(default));
                 Assert.AreEqual(writes, storage.GateWrites);
 
                 await TestHelpers.CreateMigrationControlAsync(storage.Settings, newMigrationId);
@@ -134,7 +134,7 @@ namespace DurableTask.AzureStorage.Tests
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             var service = new AzureStorageOrchestrationService(storage.Settings, storage.MigrationId);
-            var client = (AzureStorageClient)typeof(AzureStorageOrchestrationService)
+            var client = (MigratingAzureStorageClient)typeof(AzureStorageOrchestrationService)
                 .GetField("azureStorageClient", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(service)!;
             // Capture the entity API before drain so reuse also exercises the guard.
             EntityBackendQueries entities = ((IEntityOrchestrationService)service).EntityBackendQueries!;
@@ -184,7 +184,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             Func<Task>[] writes = CachedWrites(client);
             try
             {
@@ -237,7 +237,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 await client.InitializeMigrationAsync();
@@ -277,7 +277,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 await client.InitializeMigrationAsync();
@@ -312,7 +312,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
 
             // Drain can start before this host starts or while it fetches a key.
             if (beforeStartup)
@@ -332,7 +332,7 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.IsTrue(client.IsMigrationEnding);
                 Assert.AreEqual(DateTimeOffset.FromUnixTimeSeconds(0), storage.Expiry, "No SAS deadline may be published after drain wins.");
                 Assert.AreEqual(2, storage.GateWrites, "Only initial creation and drain should commit.");
-                Assert.ThrowsException<OrchestrationServiceUnavailableException>(() => client.EnsureAccess());
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => client.EnsureAccessAsync(default));
                 if (beforeStartup)
                 {
                     Assert.AreEqual(0, storage.DelegationRequests);
@@ -351,7 +351,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 if (initialFailure)
@@ -391,7 +391,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task Initialization_MissingControlRowFailsWithoutGrantingAccess()
         {
             using StorageResponses storage = new();
-            AzureStorageClient client = new(storage.Settings, storage.MigrationId);
+            MigratingAzureStorageClient client = new(storage.Settings, storage.MigrationId);
             try
             {
                 // 1. A new host cannot create the row or issue credentials.
@@ -411,7 +411,7 @@ namespace DurableTask.AzureStorage.Tests
                 storage.Gates.Remove(storage.MigrationId.ToString("D"));
                 int writes = storage.GateWrites;
                 int keys = storage.DelegationRequests;
-                AzureStorageClient restarted = new(storage.Settings, storage.MigrationId);
+                MigratingAzureStorageClient restarted = new(storage.Settings, storage.MigrationId);
                 await Assert.ThrowsExceptionAsync<InvalidOperationException>(() => restarted.InitializeMigrationAsync());
                 Assert.IsFalse(storage.GateExists);
                 Assert.AreEqual(writes, storage.GateWrites);
@@ -433,11 +433,14 @@ namespace DurableTask.AzureStorage.Tests
             {
                 await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             }
-            var client = new AzureStorageClient(storage.Settings, migrationId: migrating ? storage.MigrationId : (Guid?)null);
+            AzureStorageClient client = AzureStorageClient.Create(storage.Settings, migrating ? storage.MigrationId : (Guid?)null);
             try
             {
-                await client.InitializeMigrationAsync();
-                await client.StopMigrationTokenRefreshAsync();
+                if (client is MigratingAzureStorageClient migrationClient)
+                {
+                    await migrationClient.InitializeMigrationAsync();
+                    await migrationClient.StopMigrationTokenRefreshAsync();
+                }
                 // Fail one request for each service to check whether its SDK retries the write.
                 foreach (Func<Task> write in CachedWrites(client))
                 {
@@ -475,7 +478,10 @@ namespace DurableTask.AzureStorage.Tests
             }
             finally
             {
-                await client.StopMigrationTokenRefreshAsync();
+                if (client is MigratingAzureStorageClient migrationClient)
+                {
+                    await migrationClient.StopMigrationTokenRefreshAsync();
+                }
             }
         }
 
@@ -487,7 +493,7 @@ namespace DurableTask.AzureStorage.Tests
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             using var service = new AzureStorageOrchestrationService(storage.Settings, storage.MigrationId);
-            var client = GetPrivateField<AzureStorageClient>(service, "azureStorageClient");
+            var client = GetPrivateField<MigratingAzureStorageClient>(service, "azureStorageClient");
             try
             {
                 Func<Task>[] writes = CachedWrites(client);
@@ -546,7 +552,7 @@ namespace DurableTask.AzureStorage.Tests
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             using var service = new AzureStorageOrchestrationService(storage.Settings, storage.MigrationId);
-            var client = GetPrivateField<AzureStorageClient>(service, "azureStorageClient");
+            var client = GetPrivateField<MigratingAzureStorageClient>(service, "azureStorageClient");
             try
             {
                 // A client-only service may renew without ever starting a worker.
@@ -576,7 +582,7 @@ namespace DurableTask.AzureStorage.Tests
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
             storage.Settings.MaxStorageOperationConcurrency = 1;
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 // 1. Cache the clients and stop background renewal.
@@ -626,7 +632,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 // 1. Reject the request, either twice or after closing the gate.
@@ -667,7 +673,7 @@ namespace DurableTask.AzureStorage.Tests
         {
             using var storage = new StorageResponses();
             await TestHelpers.CreateMigrationControlAsync(storage.Settings, storage.MigrationId);
-            var client = new AzureStorageClient(storage.Settings, storage.MigrationId);
+            var client = new MigratingAzureStorageClient(storage.Settings, storage.MigrationId);
             try
             {
                 // 1. Return the chosen error code and detail.
@@ -773,9 +779,12 @@ namespace DurableTask.AzureStorage.Tests
                 HttpPipelineTransport transport = this;
                 var credential = new TestCredential();
                 var provider = new StorageAccountClientProvider(
-                    StorageServiceClientProvider.ForBlob("account", credential, Options(new BlobClientOptions())),
-                    StorageServiceClientProvider.ForQueue("account", credential, Options(new QueueClientOptions())),
-                    StorageServiceClientProvider.ForTable("account", new TestCredential(assertTableScope: true), Options(new TableClientOptions())));
+                    StorageServiceClientProvider.ForBlobWithOptionsFactory("account", credential, () => Options(new BlobClientOptions())),
+                    StorageServiceClientProvider.ForQueueWithOptionsFactory("account", credential, () => Options(new QueueClientOptions())),
+                    StorageServiceClientProvider.ForTableWithOptionsFactory(
+                        "account",
+                        new TestCredential(assertTableScope: true),
+                        () => Options(new TableClientOptions())));
                 this.Settings = new AzureStorageOrchestrationServiceSettings { TaskHubName = "TestHub", StorageAccountClientProvider = provider };
                 this.Control = new AzureStorageMigration(provider.Table.CreateClient(provider.Table.CreateOptions()), "TestHub");
 

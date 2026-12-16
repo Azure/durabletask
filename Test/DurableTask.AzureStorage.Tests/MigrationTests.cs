@@ -67,7 +67,7 @@ namespace DurableTask.AzureStorage.Tests
             using var service = migrating
                 ? new AzureStorageOrchestrationService(settings, migrationId)
                 : new AzureStorageOrchestrationService(settings);
-            var storage = new AzureStorageClient(settings, migrationId: migrating ? migrationId : (Guid?)null);
+            AzureStorageClient storage = AzureStorageClient.Create(settings, migrating ? migrationId : (Guid?)null);
             var manager = new MessageManager(settings, storage, settings.TaskHubName + "-largemessages");
             // Dedicated queues let us inspect receipts without the service listeners consuming our messages.
             var control = new ControlQueue(storage, settings.TaskHubName + "-test-control", manager);
@@ -145,7 +145,10 @@ namespace DurableTask.AzureStorage.Tests
                 {
                     await service.StopAsync();
                 }
-                await storage.StopMigrationTokenRefreshAsync();
+                if (storage is MigratingAzureStorageClient migrationClient)
+                {
+                    await migrationClient.StopMigrationTokenRefreshAsync();
+                }
                 var queues = settings.StorageAccountClientProvider!.Queue.CreateClient(settings.StorageAccountClientProvider.Queue.CreateOptions());
                 await queues.GetQueueClient(control.Name).DeleteIfExistsAsync();
                 await queues.GetQueueClient(activity.Name).DeleteIfExistsAsync();
@@ -862,7 +865,7 @@ namespace DurableTask.AzureStorage.Tests
                 var runtimeStatuses = new[] { OrchestrationStatus.Completed };
                 var condition = new OrchestrationInstanceStatusQueryCondition();
 
-                // Every public API that calls ThrowIfMigrationEnding.
+                // Client and worker calls must stop when migration ends.
                 var guardedApis = new (string Name, Func<Task> Invoke)[]
                 {
                     ("CreateTaskOrchestrationAsync(message)", () => svc.CreateTaskOrchestrationAsync(creationMessage)),

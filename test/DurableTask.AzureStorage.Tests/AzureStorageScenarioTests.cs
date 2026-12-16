@@ -3054,7 +3054,10 @@ namespace DurableTask.AzureStorage.Tests
             Assert.IsTrue(value.EndsWith(".json.gz"));
 
             string blobName = value.Split('/').Last();
-            Assert.IsTrue(await serviceClient.GetBlobContainerClient(new BlobUriBuilder(new Uri(value)).BlobContainerName).GetBlobClient(new BlobUriBuilder(new Uri(value)).BlobName).ExistsAsync(), $"Blob named {blobName} is expected to exist.");
+            BlobUriBuilder blobUri = new(new Uri(value));
+            Assert.IsTrue(
+                await serviceClient.GetBlobContainerClient(blobUri.BlobContainerName).GetBlobClient(blobUri.BlobName).ExistsAsync(),
+                $"Blob named {blobName} is expected to exist.");
 
             string containerName = $"{taskHubName.ToLowerInvariant()}-largemessages";
             BlobContainerClient container = serviceClient.GetBlobContainerClient(containerName);
