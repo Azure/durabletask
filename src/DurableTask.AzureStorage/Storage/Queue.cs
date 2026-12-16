@@ -24,14 +24,13 @@ namespace DurableTask.AzureStorage.Storage
 
     class Queue
     {
-        readonly AzureStorageClient azureStorageClient;
         readonly AzureStorageOrchestrationServiceStats stats;
         readonly QueueClient queueClient;
+        protected virtual QueueClient Client => this.queueClient;
 
         public Queue(AzureStorageClient azureStorageClient, QueueServiceClient queueServiceClient, string queueName)
         {
-            this.azureStorageClient = azureStorageClient;
-            this.stats = this.azureStorageClient.Stats;
+            this.stats = azureStorageClient.Stats;
             this.queueClient = queueServiceClient.GetQueueClient(queueName);
         }
 
@@ -39,16 +38,20 @@ namespace DurableTask.AzureStorage.Storage
 
         public Uri Uri => this.queueClient.Uri;
 
-        public async Task<int> GetApproximateMessagesCountAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<int> GetApproximateMessagesCountAsync(CancellationToken cancellationToken = default)
         {
-            QueueProperties properties = await this.queueClient.GetPropertiesAsync(cancellationToken).DecorateFailure();
+            QueueProperties properties = await this.Client.GetPropertiesAsync(cancellationToken).DecorateFailure();
             return properties.ApproximateMessagesCount;
         }
 
-        public async Task AddMessageAsync(string message, TimeSpan? visibilityDelay, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
+        public async virtual Task AddMessageAsync(
+            string message,
+            TimeSpan? visibilityDelay,
+            Guid? clientRequestId = null,
+            CancellationToken cancellationToken = default)
         {
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
-            await this.queueClient
+            await this.Client
                 .SendMessageAsync(
                     message,
                     visibilityDelay,
@@ -59,10 +62,14 @@ namespace DurableTask.AzureStorage.Storage
             this.stats.MessagesSent.Increment();
         }
 
-        public async Task<UpdateReceipt> UpdateMessageAsync(QueueMessage queueMessage, TimeSpan visibilityTimeout, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
+        public async virtual Task<UpdateReceipt> UpdateMessageAsync(
+            QueueMessage queueMessage,
+            TimeSpan visibilityTimeout,
+            Guid? clientRequestId = null,
+            CancellationToken cancellationToken = default)
         {
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
-            UpdateReceipt receipt = await this.queueClient
+            UpdateReceipt receipt = await this.Client
                 .UpdateMessageAsync(
                     queueMessage.MessageId,
                     queueMessage.PopReceipt,
@@ -74,10 +81,13 @@ namespace DurableTask.AzureStorage.Storage
             return receipt;
         }
 
-        public async Task DeleteMessageAsync(QueueMessage queueMessage, Guid? clientRequestId = null, CancellationToken cancellationToken = default)
+        public async virtual Task DeleteMessageAsync(
+            QueueMessage queueMessage,
+            Guid? clientRequestId = null,
+            CancellationToken cancellationToken = default)
         {
             using IDisposable scope = OperationContext.CreateClientRequestScope(clientRequestId);
-            await this.queueClient
+            await this.Client
                 .DeleteMessageAsync(
                     queueMessage.MessageId,
                     queueMessage.PopReceipt,
@@ -87,9 +97,11 @@ namespace DurableTask.AzureStorage.Storage
             this.stats.MessagesUpdated.Increment();
         }
 
-        public async Task<QueueMessage?> GetMessageAsync(TimeSpan visibilityTimeout, CancellationToken cancellationToken = default)
+        public async virtual Task<QueueMessage?> GetMessageAsync(
+            TimeSpan visibilityTimeout,
+            CancellationToken cancellationToken = default)
         {
-            QueueMessage message = await this.queueClient.ReceiveMessageAsync(visibilityTimeout, cancellationToken).DecorateFailure();
+            QueueMessage message = await this.Client.ReceiveMessageAsync(visibilityTimeout, cancellationToken).DecorateFailure();
 
             if (message == null)
             {
@@ -100,40 +112,45 @@ namespace DurableTask.AzureStorage.Storage
             return message;
         }
 
-        public async Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<bool> ExistsAsync(CancellationToken cancellationToken = default)
         {
-            return await this.queueClient.ExistsAsync(cancellationToken).DecorateFailure();
+            return await this.Client.ExistsAsync(cancellationToken).DecorateFailure();
         }
 
-        public async Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<bool> CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
         {
             // If we received null, then the response must have been a 409 (Conflict) and the queue must already exist
             Response response = await this.queueClient.CreateIfNotExistsAsync(cancellationToken: cancellationToken).DecorateFailure();
             return response != null;
         }
 
-        public async Task<bool> DeleteIfExistsAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<bool> DeleteIfExistsAsync(CancellationToken cancellationToken = default)
         {
-            return await this.queueClient.DeleteIfExistsAsync(cancellationToken).DecorateFailure();
+            return await this.Client.DeleteIfExistsAsync(cancellationToken).DecorateFailure();
         }
 
-        public async Task<IReadOnlyCollection<QueueMessage>> GetMessagesAsync(int batchSize, TimeSpan visibilityTimeout, CancellationToken cancellationToken = default)
+        public async virtual Task<IReadOnlyCollection<QueueMessage>> GetMessagesAsync(
+            int batchSize,
+            TimeSpan visibilityTimeout,
+            CancellationToken cancellationToken = default)
         {
-            QueueMessage[] messages = await this.queueClient.ReceiveMessagesAsync(batchSize, visibilityTimeout, cancellationToken).DecorateFailure();
+            QueueMessage[] messages = await this.Client.ReceiveMessagesAsync(batchSize, visibilityTimeout, cancellationToken).DecorateFailure();
             this.stats.MessagesRead.Increment(messages.Length);
             return messages;
         }
 
-        public async Task<IReadOnlyCollection<PeekedMessage>> PeekMessagesAsync(int batchSize, CancellationToken cancellationToken = default)
+        public async virtual Task<IReadOnlyCollection<PeekedMessage>> PeekMessagesAsync(
+            int batchSize,
+            CancellationToken cancellationToken = default)
         {
-            PeekedMessage[] messages = await this.queueClient.PeekMessagesAsync(batchSize, cancellationToken).DecorateFailure();
+            PeekedMessage[] messages = await this.Client.PeekMessagesAsync(batchSize, cancellationToken).DecorateFailure();
             this.stats.MessagesRead.Increment(messages.Length);
             return messages;
         }
 
-        public async Task<PeekedMessage?> PeekMessageAsync(CancellationToken cancellationToken = default)
+        public async virtual Task<PeekedMessage?> PeekMessageAsync(CancellationToken cancellationToken = default)
         {
-            return await this.queueClient.PeekMessageAsync(cancellationToken).DecorateFailure();
+            return await this.Client.PeekMessageAsync(cancellationToken).DecorateFailure();
         }
     }
 }

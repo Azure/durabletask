@@ -206,8 +206,12 @@ namespace DurableTask.AzureStorage.Storage
             TokenCredential? credential = (this.tableProvider as IStorageTokenCredentialProvider)?.TokenCredential;
             if (credential != null && (this.tableKey == null || this.tableKey.ExpiresOn <= serverTime.AddMinutes(5)))
             {
-                TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(this.tableService.Uri, credential,
-                    this.tableProvider.CreateOptions(), serverTime, cancellationToken).ConfigureAwait(false);
+                TableUserDelegationKey key = await TableUserDelegationKey.GetAsync(
+                    this.tableService.Uri,
+                    credential,
+                    this.tableProvider.CreateFreshOptions(),
+                    serverTime,
+                    cancellationToken).ConfigureAwait(false);
                 lock (this.sync)
                 {
                     this.tableKey = key;
