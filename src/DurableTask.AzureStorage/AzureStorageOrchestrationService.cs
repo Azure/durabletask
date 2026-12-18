@@ -2359,7 +2359,8 @@ namespace DurableTask.AzureStorage
             if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
             {
                 migrationClient.MigrationEnding -= this.EnterMigrationEnding;
-                _ = migrationClient.StopMigrationTokenRefreshAsync();
+                // A drain callback may still be using the cancellation source.
+                migrationClient.StopMigrationTokenRefreshAsync().GetAwaiter().GetResult();
                 this.migrationEndingSource.Dispose();
             }
 
