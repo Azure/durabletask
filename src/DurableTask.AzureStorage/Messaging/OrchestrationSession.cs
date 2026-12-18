@@ -106,7 +106,7 @@ namespace DurableTask.AzureStorage.Messaging
             if (!await this.messagesAvailableEvent.WaitAsync(this.idleTimeout, this.shutdownToken)
                 || this.ControlQueue.IsMigrationEnding)
             {
-                return null;
+                return null; // timed-out or shutting down or migration ending
             }
 
             this.StartNewLogicalTraceScope();
