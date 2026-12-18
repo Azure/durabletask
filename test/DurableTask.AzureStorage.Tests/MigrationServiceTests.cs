@@ -14,8 +14,10 @@
 namespace DurableTask.AzureStorage.Tests
 {
     using System;
+    using System.Threading;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
+    using DurableTask.AzureStorage.Messaging;
     using DurableTask.Core;
     using DurableTask.Core.Entities;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -124,6 +126,48 @@ namespace DurableTask.AzureStorage.Tests
                     () => service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.Zero, default));
                 await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
                     () => service.LockNextTaskActivityWorkItem(TimeSpan.Zero, default));
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task Drain_ExtendedSessionDoesNotDispatchBufferedEntitySignal()
+        {
+            // 1. Open an extended session with the first signal.
+            this.settings.ExtendedSessionsEnabled = true;
+            this.settings.UseSeparateQueueForEntityWorkItems = true;
+            this.settings.MaxQueuePollingInterval = TimeSpan.FromMilliseconds(100);
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            OrchestrationInstance entity = new() { InstanceId = "@counter@one" };
+            TaskMessage Signal() => ClientEntityHelpers.EmitOperationSignal(
+                entity,
+                Guid.NewGuid(),
+                "increment",
+                input: null,
+                scheduledTimeUtc: null).AsTaskMessage();
+
+            await service.StartAsync();
+            try
+            {
+                await service.SendTaskOrchestrationMessageAsync(Signal());
+                IEntityOrchestrationService dispatcher = service;
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+                TaskOrchestrationWorkItem item = await dispatcher.LockNextEntityWorkItemAsync(TimeSpan.MaxValue, timeout.Token);
+                Assert.IsNotNull(item);
+                OrchestrationSession session = (OrchestrationSession)item.Session;
+
+                // 2. Buffer a second signal before the worker sees drain.
+                await service.SendTaskOrchestrationMessageAsync(Signal());
+                await TestHelpers.WaitFor(() => session.PendingMessages.Count == 1, TimeSpan.FromSeconds(15));
+                await TestHelpers.BeginMigrationDrainAsync(this.settings, this.migrationId);
+                await TestHelpers.WaitFor(() => service.IsMigrationEnding, TimeSpan.FromSeconds(15));
+
+                // 3. Leave the signal in the buffer when the dispatcher asks for more work.
+                Assert.IsNull(await session.FetchNewOrchestrationMessagesAsync(item));
+                Assert.AreEqual(1, session.PendingMessages.Count);
             }
             finally
             {
