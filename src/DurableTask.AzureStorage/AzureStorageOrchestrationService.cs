@@ -522,7 +522,7 @@ namespace DurableTask.AzureStorage
 
         void EnterMigrationEnding()
         {
-            // Stop pending receives and app lease acquisition.
+            // Stop pending receives, lease acquisition, and lease renewal.
             this.migrationEndingSource.Cancel();
 
             foreach (ControlQueue queue in this.allControlQueues.Values)
@@ -537,10 +537,16 @@ namespace DurableTask.AzureStorage
             return this.MigrationClient?.EnsureAccessAsync(cancellationToken) ?? Task.CompletedTask;
         }
 
-        void ThrowIfMigrationEnding()
+        void ThrowIfMigrationEnding(string activityId = null)
         {
             if (this.IsMigrationEnding)
             {
+                if (activityId != null)
+                {
+                    // Forget the activity locally without changing its queue message.
+                    this.RemoveActivitySession(activityId);
+                }
+
                 throw new OrchestrationServiceUnavailableException("Migration is ending. Source storage access is disabled.");
             }
         }
@@ -1740,7 +1746,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task CompleteTaskActivityWorkItemAsync(TaskActivityWorkItem workItem, TaskMessage responseTaskMessage)
         {
-            this.ThrowIfMigrationEnding();
+            this.ThrowIfMigrationEnding(workItem.Id);
             ActivitySession session;
             if (!this.activeActivitySessions.TryGetValue(workItem.Id, out session))
             {
@@ -1774,10 +1780,7 @@ namespace DurableTask.AzureStorage
             // Next, delete the work item queue message. This must come after enqueuing the response message.
             await this.workItemQueue.DeleteMessageAsync(session.MessageData, session);
 
-            if (this.activeActivitySessions.TryRemove(workItem.Id, out _))
-            {
-                this.stats.ActiveActivityExecutions.Decrement();
-            }
+            this.RemoveActivitySession(workItem.Id);
         }
 
         /// <inheritdoc />
@@ -1810,7 +1813,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task AbandonTaskActivityWorkItemAsync(TaskActivityWorkItem workItem)
         {
-            this.ThrowIfMigrationEnding();
+            this.ThrowIfMigrationEnding(workItem.Id);
             ActivitySession session;
             if (!this.activeActivitySessions.TryGetValue(workItem.Id, out session))
             {
@@ -1829,7 +1832,12 @@ namespace DurableTask.AzureStorage
                 "The activity work item was abandoned by the dispatcher.",
                 session);
 
-            if (this.activeActivitySessions.TryRemove(workItem.Id, out _))
+            this.RemoveActivitySession(workItem.Id);
+        }
+
+        void RemoveActivitySession(string activityId)
+        {
+            if (this.activeActivitySessions.TryRemove(activityId, out _))
             {
                 this.stats.ActiveActivityExecutions.Decrement();
             }

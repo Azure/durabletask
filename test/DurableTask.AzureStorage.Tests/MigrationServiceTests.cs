@@ -14,8 +14,12 @@
 namespace DurableTask.AzureStorage.Tests
 {
     using System;
+    using System.Collections.Concurrent;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
+    using Azure.Storage.Queues;
+    using DurableTask.AzureStorage.Messaging;
+    using DurableTask.AzureStorage.Monitoring;
     using DurableTask.Core;
     using DurableTask.Core.Entities;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -128,6 +132,53 @@ namespace DurableTask.AzureStorage.Tests
             finally
             {
                 await service.StopAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task Drain_RetiresDispatchedActivityOnce(bool completeFirst)
+        {
+            this.settings.UseAppLease = false;
+            TimeSpan timeout = TimeSpan.FromSeconds(15);
+            using AzureStorageOrchestrationService worker = new(this.settings, this.migrationId);
+            await worker.StartAsync();
+            try
+            {
+                // 1. Start drain while an activity is running.
+                await TestHelpers.EnqueueActivityAsync(worker, "in-flight");
+                TaskActivityWorkItem item = await TestHelpers.LockActivityAsync(worker, timeout);
+                Assert.IsNotNull(item);
+                ConcurrentDictionary<string, ActivitySession> sessions =
+                    TestHelpers.GetField<ConcurrentDictionary<string, ActivitySession>>(worker, "activeActivitySessions");
+                AzureStorageOrchestrationServiceStats stats = TestHelpers.GetField<AzureStorageOrchestrationServiceStats>(worker, "stats");
+                string popReceipt = sessions[item.Id].MessageData.OriginalQueueMessage.PopReceipt;
+                Assert.AreEqual(1L, stats.ActiveActivityExecutions.Value);
+                await TestHelpers.BeginMigrationDrainAsync(this.settings, this.migrationId);
+                await TestHelpers.WaitFor(() => worker.IsMigrationEnding, timeout);
+
+                // 2. The dispatcher also abandons an activity if completion fails.
+                if (completeFirst)
+                {
+                    await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                        () => worker.CompleteTaskActivityWorkItemAsync(item, new TaskMessage()));
+                    Assert.IsFalse(sessions.ContainsKey(item.Id));
+                    Assert.AreEqual(0L, stats.ActiveActivityExecutions.Value);
+                }
+
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => worker.AbandonTaskActivityWorkItemAsync(item));
+                Assert.IsFalse(sessions.ContainsKey(item.Id));
+                Assert.AreEqual(0L, stats.ActiveActivityExecutions.Value);
+
+                // 3. The original receipt still works only if the message was left alone.
+                QueueClient queue = new(TestHelpers.GetTestStorageAccountConnectionString(), worker.WorkItemQueue.Name);
+                await queue.DeleteMessageAsync(item.Id, popReceipt);
+            }
+            finally
+            {
+                await worker.StopAsync();
             }
         }
 
