@@ -15,8 +15,6 @@ namespace DurableTask.AzureStorage.Tests
 {
     using Azure;
     using Azure.Data.Tables;
-    using DurableTask.Core;
-    using DurableTask.Core.History;
     using DurableTask.Core.Logging;
     using DurableTask.Core.Settings;
     using Microsoft.Extensions.Logging;
@@ -24,8 +22,6 @@ namespace DurableTask.AzureStorage.Tests
     using System.Configuration;
     using System.Diagnostics;
     using System.Diagnostics.Tracing;
-    using System.Reflection;
-    using System.Threading;
     using System.Threading.Tasks;
 
     static class TestHelpers
@@ -141,40 +137,6 @@ namespace DurableTask.AzureStorage.Tests
         static string? GetTestSetting(string name)
         {
             return Environment.GetEnvironmentVariable("DurableTaskTest" + name);
-        }
-
-        public static async Task EnqueueActivityAsync(
-            AzureStorageOrchestrationService service,
-            string activityName)
-        {
-            OrchestrationInstance instance = new()
-            {
-                ExecutionId = Guid.NewGuid().ToString("N"),
-                InstanceId = Guid.NewGuid().ToString("N"),
-            };
-
-            await service.WorkItemQueue.AddMessageAsync(
-                new TaskMessage
-                {
-                    Event = new TaskScheduledEvent(0, activityName),
-                    OrchestrationInstance = instance,
-                },
-                instance);
-        }
-
-        public static async Task<TaskActivityWorkItem> LockActivityAsync(
-            AzureStorageOrchestrationService service,
-            TimeSpan timeout)
-        {
-            using CancellationTokenSource cancellation = new(timeout);
-            return await service.LockNextTaskActivityWorkItem(timeout, cancellation.Token);
-        }
-
-        public static T GetField<T>(object instance, string name)
-        {
-            FieldInfo field = instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)
-                ?? throw new MissingFieldException(instance.GetType().FullName, name);
-            return (T)field.GetValue(instance)!;
         }
 
         public static async Task WaitFor(Func<bool> condition, TimeSpan timeout)

@@ -15,14 +15,17 @@ namespace DurableTask.AzureStorage.Tests
 {
     using System;
     using System.Linq;
+    using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
     using Azure.Storage.Blobs.Specialized;
+    using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Partitioning;
     using DurableTask.Core;
+    using DurableTask.Core.History;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
 
     [TestClass]
@@ -44,7 +47,7 @@ namespace DurableTask.AzureStorage.Tests
                 await owner.StartAsync();
                 await WaitForOwnerAsync(owner);
                 await passive.StartAsync();
-                await TestHelpers.EnqueueActivityAsync(owner, "activity");
+                await EnqueueActivityAsync(owner, "activity");
 
                 using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(1)))
                 {
@@ -54,7 +57,7 @@ namespace DurableTask.AzureStorage.Tests
                     Assert.IsNull(passiveWorkItem);
                 }
 
-                TaskActivityWorkItem ownerWorkItem = await TestHelpers.LockActivityAsync(owner, TestTimeout);
+                TaskActivityWorkItem ownerWorkItem = await LockActivityAsync(owner);
                 Assert.IsNotNull(ownerWorkItem);
                 await owner.AbandonTaskActivityWorkItemAsync(ownerWorkItem);
             }
@@ -79,12 +82,12 @@ namespace DurableTask.AzureStorage.Tests
                 await worker1.StartAsync();
                 await WaitForOwnerAsync(worker1);
                 await worker2.StartAsync();
-                await TestHelpers.EnqueueActivityAsync(worker1, "activity-1");
-                await TestHelpers.EnqueueActivityAsync(worker1, "activity-2");
+                await EnqueueActivityAsync(worker1, "activity-1");
+                await EnqueueActivityAsync(worker1, "activity-2");
 
                 TaskActivityWorkItem[] workItems = await Task.WhenAll(
-                    TestHelpers.LockActivityAsync(worker1, TestTimeout),
-                    TestHelpers.LockActivityAsync(worker2, TestTimeout));
+                    LockActivityAsync(worker1),
+                    LockActivityAsync(worker2));
 
                 Assert.IsNotNull(workItems[0]);
                 Assert.IsNotNull(workItems[1]);
@@ -113,12 +116,12 @@ namespace DurableTask.AzureStorage.Tests
                 await worker1.CreateAsync();
                 await worker1.StartAsync();
                 await worker2.StartAsync();
-                await TestHelpers.EnqueueActivityAsync(worker1, "activity-1");
-                await TestHelpers.EnqueueActivityAsync(worker1, "activity-2");
+                await EnqueueActivityAsync(worker1, "activity-1");
+                await EnqueueActivityAsync(worker1, "activity-2");
 
                 TaskActivityWorkItem[] workItems = await Task.WhenAll(
-                    TestHelpers.LockActivityAsync(worker1, TestTimeout),
-                    TestHelpers.LockActivityAsync(worker2, TestTimeout));
+                    LockActivityAsync(worker1),
+                    LockActivityAsync(worker2));
 
                 Assert.IsNotNull(workItems[0]);
                 Assert.IsNotNull(workItems[1]);
@@ -161,14 +164,14 @@ namespace DurableTask.AzureStorage.Tests
                     completionAfterLoss,
                     "Ownership loss alone must not cancel a receive that already started.");
 
-                await TestHelpers.EnqueueActivityAsync(service, "received-after-loss");
+                await EnqueueActivityAsync(service, "received-after-loss");
                 TaskActivityWorkItem workItem = await WithTimeoutAsync(pendingReceive);
                 Assert.IsNotNull(
                     workItem,
                     "A receive that started while owned may admit a message after ownership is lost.");
                 await service.AbandonTaskActivityWorkItemAsync(workItem);
 
-                await TestHelpers.EnqueueActivityAsync(service, "blocked-next-receive");
+                await EnqueueActivityAsync(service, "blocked-next-receive");
                 using (var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(250)))
                 {
                     TaskActivityWorkItem blockedWorkItem =
@@ -177,7 +180,7 @@ namespace DurableTask.AzureStorage.Tests
                 }
 
                 GetAppLeaseManager(service).SetActivityOwnership(ownsLease: true);
-                TaskActivityWorkItem recoveredWorkItem = await TestHelpers.LockActivityAsync(service, TestTimeout);
+                TaskActivityWorkItem recoveredWorkItem = await LockActivityAsync(service);
                 Assert.IsNotNull(recoveredWorkItem);
                 await service.AbandonTaskActivityWorkItemAsync(recoveredWorkItem);
             }
@@ -201,9 +204,9 @@ namespace DurableTask.AzureStorage.Tests
                 await owner.CreateAsync();
                 await owner.StartAsync();
                 await WaitForOwnerAsync(owner);
-                await TestHelpers.EnqueueActivityAsync(owner, "in-flight");
+                await EnqueueActivityAsync(owner, "in-flight");
 
-                TaskActivityWorkItem inFlightWorkItem = await TestHelpers.LockActivityAsync(owner, TestTimeout);
+                TaskActivityWorkItem inFlightWorkItem = await LockActivityAsync(owner);
                 await owner.StopAsync(isForced: true);
 
                 TaskActivityWorkItem renewedWorkItem =
@@ -237,7 +240,9 @@ namespace DurableTask.AzureStorage.Tests
                 await owner.StartAsync();
                 await WaitForOwnerAsync(owner);
                 await passive.StartAsync();
-                Task acquisition = TestHelpers.GetField<Task>(GetAppLeaseManager(passive), "acquireTask");
+                FieldInfo field = typeof(AppLeaseManager).GetField("acquireTask", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.IsNotNull(field);
+                Task acquisition = (Task)field.GetValue(GetAppLeaseManager(passive));
                 Assert.IsFalse(acquisition.IsCompleted);
 
                 // 2. Drain must stop acquisition before the worker shuts down.
@@ -252,46 +257,6 @@ namespace DurableTask.AzureStorage.Tests
                 await StopAsync(passive);
                 await StopAsync(owner);
                 await DeleteAndDisposeAsync(taskHubName, owner, passive, owner);
-                TableClient control = new(TestHelpers.GetTestStorageAccountConnectionString(), taskHubName + "MigrationCtrl");
-                await control.DeleteAsync();
-            }
-        }
-
-        [TestMethod]
-        public async Task Drain_StopsRenewingAnOwnedAppLease()
-        {
-            string taskHubName = GetTaskHubName();
-            Guid migrationId = Guid.NewGuid();
-            AzureStorageOrchestrationServiceSettings settings = CreateSettings(taskHubName, "PrimaryApp", useAppLease: true);
-            settings.AppLeaseOptions.RenewInterval = TimeSpan.FromMinutes(5);
-            AzureStorageOrchestrationService owner = new(settings, migrationId);
-            await TestHelpers.CreateMigrationControlAsync(settings, migrationId);
-            try
-            {
-                // 1. Wait until the worker owns the lease and is renewing it.
-                await owner.StartAsync();
-                await WaitForOwnerAsync(owner);
-                AppLeaseManager manager = GetAppLeaseManager(owner);
-                await TestHelpers.WaitFor(() => TestHelpers.GetField<Task>(manager, "renewTask") != null, TestTimeout);
-                Task acquisition = TestHelpers.GetField<Task>(manager, "acquireTask");
-                Task renewal = TestHelpers.GetField<Task>(manager, "renewTask");
-                Assert.IsFalse(renewal.IsCompleted);
-                Assert.IsTrue(TestHelpers.GetField<bool>(manager, "isLeaseOwner"));
-                Assert.IsTrue(TestHelpers.GetField<bool>(manager, "hasActivityOwnership"));
-
-                // 2. Drain must end renewal before we stop the worker.
-                await TestHelpers.BeginMigrationDrainAsync(settings, migrationId);
-                await TestHelpers.WaitFor(() => renewal.IsCompleted && acquisition.IsCompleted, TestTimeout);
-                await Task.WhenAll(renewal, acquisition);
-                Assert.IsTrue(owner.IsMigrationEnding);
-                Assert.IsFalse(TestHelpers.GetField<bool>(manager, "isLeaseOwner"));
-                Assert.IsFalse(TestHelpers.GetField<bool>(manager, "hasActivityOwnership"));
-            }
-            finally
-            {
-                await StopAsync(owner);
-                using AzureStorageOrchestrationService cleanup = new(settings);
-                await DeleteAndDisposeAsync(taskHubName, cleanup, owner);
                 TableClient control = new(TestHelpers.GetTestStorageAccountConnectionString(), taskHubName + "MigrationCtrl");
                 await control.DeleteAsync();
             }
@@ -374,6 +339,25 @@ namespace DurableTask.AzureStorage.Tests
             return "activitygate" + Guid.NewGuid().ToString("N").Substring(0, 12);
         }
 
+        static async Task EnqueueActivityAsync(
+            AzureStorageOrchestrationService service,
+            string activityName)
+        {
+            var instance = new OrchestrationInstance
+            {
+                ExecutionId = Guid.NewGuid().ToString("N"),
+                InstanceId = Guid.NewGuid().ToString("N"),
+            };
+
+            await service.WorkItemQueue.AddMessageAsync(
+                new TaskMessage
+                {
+                    Event = new TaskScheduledEvent(0, activityName),
+                    OrchestrationInstance = instance,
+                },
+                instance);
+        }
+
         static async Task WaitForOwnerAsync(AzureStorageOrchestrationService service)
         {
             await TestHelpers.WaitFor(
@@ -383,7 +367,25 @@ namespace DurableTask.AzureStorage.Tests
 
         static AppLeaseManager GetAppLeaseManager(AzureStorageOrchestrationService service)
         {
-            return TestHelpers.GetField<AppLeaseManager>(service, "appLeaseManager");
+            FieldInfo field = typeof(AzureStorageOrchestrationService).GetField(
+                "appLeaseManager",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(field);
+
+            var appLeaseManager = field.GetValue(service) as AppLeaseManager;
+            Assert.IsNotNull(appLeaseManager);
+            return appLeaseManager;
+        }
+
+        static async Task<TaskActivityWorkItem> LockActivityAsync(
+            AzureStorageOrchestrationService service)
+        {
+            using (var cancellation = new CancellationTokenSource(TestTimeout))
+            {
+                return await service.LockNextTaskActivityWorkItem(
+                    TestTimeout,
+                    cancellation.Token);
+            }
         }
 
         static async Task<T> WithTimeoutAsync<T>(Task<T> task)

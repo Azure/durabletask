@@ -42,6 +42,7 @@ namespace DurableTask.AzureStorage.Partitioning
         readonly BlobContainer appLeaseContainer;
         readonly Blob appLeaseInfoBlob;
         readonly string appLeaseId;
+        readonly AsyncManualResetEvent shutdownCompletedEvent;
         readonly object activityOwnershipLock = new object();
 
         TaskCompletionSource<object> activityOwnershipAvailable;
@@ -82,6 +83,7 @@ namespace DurableTask.AzureStorage.Partitioning
             this.appLeaseId = new Guid(appNameHashInBytes).ToString();
 
             this.isLeaseOwner = false;
+            this.shutdownCompletedEvent = new AsyncManualResetEvent();
             this.activityOwnershipAvailable = CreateActivityOwnershipSignal();
         }
 
@@ -142,9 +144,9 @@ namespace DurableTask.AzureStorage.Partitioning
                 TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
-        CancellationTokenSource CreateLeaseTokenSource()
+        CancellationTokenSource CreateStarterTokenSource()
         {
-            // Drain stops both lease acquisition and renewal.
+            // Drain must also wake a worker waiting for another app's lease.
             return this.migrationEnding.CanBeCanceled
                 ? CancellationTokenSource.CreateLinkedTokenSource(this.migrationEnding)
                 : new CancellationTokenSource();
@@ -155,7 +157,7 @@ namespace DurableTask.AzureStorage.Partitioning
             if (!this.appLeaseIsEnabled)
             {
                 this.SetActivityOwnership(ownsLease: true);
-                this.starterTokenSource = this.CreateLeaseTokenSource();
+                this.starterTokenSource = this.CreateStarterTokenSource();
 
                 await Task.Factory.StartNew(() => this.PartitionManagerStarter(this.starterTokenSource.Token));
             }
@@ -199,13 +201,12 @@ namespace DurableTask.AzureStorage.Partitioning
                 await this.acquireTask;
             }
 
-            this.starterTokenSource = this.CreateLeaseTokenSource();
+            this.starterTokenSource = this.CreateStarterTokenSource();
             this.acquireTask = await Task.Factory.StartNew(() => this.AppLeaseManagerStarter(this.starterTokenSource.Token));
         }
 
         async Task AppLeaseManagerStarter(CancellationToken cancellationToken)
         {
-            Task stopRequested = Task.Delay(Timeout.Infinite, cancellationToken);
             while (!cancellationToken.IsCancellationRequested)
             {
                 try
@@ -217,18 +218,9 @@ namespace DurableTask.AzureStorage.Partitioning
                     }
 
                     cancellationToken.ThrowIfCancellationRequested();
-                    this.isLeaseOwner = true;
                     await this.StartAppLeaseAsync();
 
-                    await Task.WhenAny(this.renewTask, stopRequested);
-                    // Drain can wake the renewer before it cancels this loop.
-                    if (this.migrationEnding.IsCancellationRequested || cancellationToken.IsCancellationRequested)
-                    {
-                        break;
-                    }
-
-                    // Stop here so the renewer never waits for itself.
-                    await this.StopAppLeaseAsync();
+                    await this.shutdownCompletedEvent.WaitAsync(Timeout.InfiniteTimeSpan, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -335,10 +327,12 @@ namespace DurableTask.AzureStorage.Partitioning
                 throw new InvalidOperationException("AppLeaseManager has already started");
             }
 
-            this.leaseRenewerCancellationTokenSource = this.CreateLeaseTokenSource();
+            this.leaseRenewerCancellationTokenSource = new CancellationTokenSource();
 
             await this.partitionManager.StartAsync();
             this.SetActivityOwnership(ownsLease: true);
+
+            this.shutdownCompletedEvent.Reset();
 
             this.renewTask = await Task.Factory.StartNew(() => this.LeaseRenewer(leaseRenewerCancellationTokenSource.Token));
         }
@@ -363,6 +357,8 @@ namespace DurableTask.AzureStorage.Partitioning
 
             this.isLeaseOwner = false;
 
+            this.shutdownCompletedEvent.Set();
+
             this.leaseRenewerCancellationTokenSource?.Dispose();
         }
 
@@ -379,6 +375,8 @@ namespace DurableTask.AzureStorage.Partitioning
             {
                 leaseAcquired = await this.TryAcquireLeaseAsync();
             }
+
+            this.isLeaseOwner = leaseAcquired;
 
             return leaseAcquired;
         }
@@ -510,7 +508,7 @@ namespace DurableTask.AzureStorage.Partitioning
                         break;
                     }
 
-                    await Task.Delay(this.options.RenewInterval, cancellationToken);
+                    await Task.Delay(this.options.RenewInterval, this.leaseRenewerCancellationTokenSource.Token);
                 }
                 catch (OperationCanceledException)
                 {
@@ -527,15 +525,21 @@ namespace DurableTask.AzureStorage.Partitioning
                 }
             }
 
-            this.isLeaseOwner = false;
-            this.SetActivityOwnership(ownsLease: false);
-
             this.settings.Logger.PartitionManagerInfo(
                 this.storageAccountName,
                 this.taskHub,
                 this.workerName,
                 this.appLeaseContainerName,
                 "Background app lease renewer task completed.");
+
+            this.settings.Logger.PartitionManagerInfo(
+                this.storageAccountName,
+                this.taskHub,
+                this.workerName,
+                this.appLeaseContainerName,
+                "Lease renewer task completing. Stopping AppLeaseManager.");
+
+            await this.StopAppLeaseAsync();
         }
 
         async Task<bool> RenewLeaseAsync()
@@ -553,13 +557,9 @@ namespace DurableTask.AzureStorage.Partitioning
                     this.appLeaseId,
                     LeaseType);
 
-                await this.appLeaseContainer.RenewLeaseAsync(appLeaseId, this.migrationEnding);
+                await this.appLeaseContainer.RenewLeaseAsync(appLeaseId);
 
                 renewed = true;
-            }
-            catch (Exception) when (this.migrationEnding.IsCancellationRequested)
-            {
-                return false;
             }
             catch (Exception ex)
             {
@@ -570,6 +570,8 @@ namespace DurableTask.AzureStorage.Partitioning
                         || storageException.HttpStatusCode == (int)HttpStatusCode.PreconditionFailed))
                 {
                     renewed = false;
+                    this.isLeaseOwner = false;
+                    this.SetActivityOwnership(ownsLease: false);
 
                     this.settings.Logger.LeaseRenewalFailed(
                         this.storageAccountName,
