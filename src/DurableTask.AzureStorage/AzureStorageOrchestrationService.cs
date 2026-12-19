@@ -563,7 +563,6 @@ namespace DurableTask.AzureStorage
             }
 
             await this.appLeaseManager.StopAsync();
-
             this.isStarted = false;
         }
 
