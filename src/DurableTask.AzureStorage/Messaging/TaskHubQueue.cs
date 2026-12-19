@@ -65,7 +65,7 @@ namespace DurableTask.AzureStorage.Messaging
 
         internal abstract TimeSpan MessageVisibilityTimeout { get; }
 
-        protected virtual int MaximumAbandonDelayInSeconds => PoisonMessageBackoffSeconds;
+        protected virtual int MaximumPoisonMessageVisibilityTimeoutInSeconds => PoisonMessageBackoffSeconds;
 
         // Intended only for use by unit tests
         internal Queue InnerQueue => this.storageQueue;
@@ -255,7 +255,9 @@ namespace DurableTask.AzureStorage.Messaging
             string eventType = taskMessage?.Event.EventType.ToString() ?? string.Empty;
             int taskEventId = taskMessage != null ? Utils.GetTaskEventId(taskMessage.Event) : -1;
 
-            // Keep the same poison message threshold even when a queue retries sooner.
+            // Exponentially backoff a given queue message until a maximum visibility delay of 10 minutes
+            // (if migration is not enabled) or 30 seconds (if migration is enabled) is reached.
+            // Once the delay hits the 10 minutes, log the message as a poison message.
             int numSecondsToWait = queueMessage.DequeueCount <= 30
                 ? Math.Min((int)Math.Pow(2, queueMessage.DequeueCount), PoisonMessageBackoffSeconds)
                 : PoisonMessageBackoffSeconds;
@@ -273,7 +275,7 @@ namespace DurableTask.AzureStorage.Messaging
                     queueMessage.DequeueCount);
             }
 
-            numSecondsToWait = Math.Min(numSecondsToWait, this.MaximumAbandonDelayInSeconds);
+            numSecondsToWait = Math.Min(numSecondsToWait, this.MaximumPoisonMessageVisibilityTimeoutInSeconds);
             this.settings.Logger.AbandoningMessage(
                 this.storageAccountName,
                 this.settings.TaskHubName,

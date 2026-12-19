@@ -54,9 +54,9 @@ namespace DurableTask.AzureStorage.Messaging
             ? TimeSpan.FromSeconds(MigrationVisibilityTimeoutSeconds)
             : this.settings.ControlQueueVisibilityTimeout;
 
-        protected override int MaximumAbandonDelayInSeconds => this.azureStorageClient is MigratingAzureStorageClient
+        protected override int MaximumPoisonMessageVisibilityTimeoutInSeconds => this.azureStorageClient is MigratingAzureStorageClient
             ? MigrationVisibilityTimeoutSeconds
-            : base.MaximumAbandonDelayInSeconds;
+            : base.MaximumPoisonMessageVisibilityTimeoutInSeconds;
 
         public async Task<IReadOnlyList<MessageData>> GetMessagesAsync(CancellationToken cancellationToken)
         {
