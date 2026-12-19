@@ -296,7 +296,8 @@ namespace DurableTask.AzureStorage
                         message.MessageMetadata = remoteInstance.ETag;
                     }
                 }
-                else if (expectedGeneration == remoteInstance?.State.Generation && this.IsScheduledAfterInstanceUpdate(message, remoteInstance?.State))
+                else if (expectedGeneration == remoteInstance?.State.Generation &&
+                    IsScheduledAfterInstanceUpdate(message, remoteInstance?.State, controlQueue.MessageVisibilityTimeout))
                 {
                     // The message was scheduled after the Instances table was updated with the orchestration info.
                     // We know almost certainly that this is a redundant message and can be safely discarded because
@@ -367,7 +368,10 @@ namespace DurableTask.AzureStorage
         /// <paramref name="remoteInstance"/> record was written to the Instances table; <c>false</c> otherwise.
         /// This logic is used to help determine whether an ExecutionStarted message is redundant and can be de-duped.
         /// </summary>
-        bool IsScheduledAfterInstanceUpdate(MessageData msg, OrchestrationState? remoteInstance)
+        static bool IsScheduledAfterInstanceUpdate(
+            MessageData msg,
+            OrchestrationState? remoteInstance,
+            TimeSpan visibilityTimeout)
         {
             if (remoteInstance == null)
             {
@@ -394,9 +398,8 @@ namespace DurableTask.AzureStorage
                 return false;
             }
 
-            // This calculation assumes that the value of ControlQueueVisibilityTimeout did not change
-            // in any meaningful way between the time the message was inserted and now.
-            DateTime latestReinsertionTime = queueMessage.NextVisibleOn.Value.Subtract(this.settings.ControlQueueVisibilityTimeout).DateTime;
+            // Use the timeout that the queue applied to this receive.
+            DateTime latestReinsertionTime = queueMessage.NextVisibleOn.Value.Subtract(visibilityTimeout).DateTime;
             return latestReinsertionTime > remoteInstance.CreatedTime;
         }
 

@@ -26,6 +26,8 @@ namespace DurableTask.AzureStorage.Messaging
 
     abstract class TaskHubQueue
     {
+        const int PoisonMessageBackoffSeconds = 600;
+
         static long messageSequenceNumber;
 
         protected readonly AzureStorageClient azureStorageClient;
@@ -61,7 +63,9 @@ namespace DurableTask.AzureStorage.Messaging
 
         public Uri Uri => this.storageQueue.Uri;
 
-        protected abstract TimeSpan MessageVisibilityTimeout { get; }
+        internal abstract TimeSpan MessageVisibilityTimeout { get; }
+
+        protected virtual int MaximumAbandonDelayInSeconds => PoisonMessageBackoffSeconds;
 
         // Intended only for use by unit tests
         internal Queue InnerQueue => this.storageQueue;
@@ -251,13 +255,11 @@ namespace DurableTask.AzureStorage.Messaging
             string eventType = taskMessage?.Event.EventType.ToString() ?? string.Empty;
             int taskEventId = taskMessage != null ? Utils.GetTaskEventId(taskMessage.Event) : -1;
 
-            // Exponentially backoff a given queue message until a maximum visibility delay of 10 minutes.
-            // Once it hits the maximum, log the message as a poison message.
-            const int maxSecondsToWait = 600;
-            int numSecondsToWait = queueMessage.DequeueCount <= 30 ? 
-                Math.Min((int)Math.Pow(2, queueMessage.DequeueCount), maxSecondsToWait) :
-                maxSecondsToWait;
-            if (numSecondsToWait == maxSecondsToWait)
+            // Keep the same poison message threshold even when a queue retries sooner.
+            int numSecondsToWait = queueMessage.DequeueCount <= 30
+                ? Math.Min((int)Math.Pow(2, queueMessage.DequeueCount), PoisonMessageBackoffSeconds)
+                : PoisonMessageBackoffSeconds;
+            if (numSecondsToWait == PoisonMessageBackoffSeconds)
             {
                 this.settings.Logger.PoisonMessageDetected(
                     this.storageAccountName,
@@ -271,6 +273,7 @@ namespace DurableTask.AzureStorage.Messaging
                     queueMessage.DequeueCount);
             }
 
+            numSecondsToWait = Math.Min(numSecondsToWait, this.MaximumAbandonDelayInSeconds);
             this.settings.Logger.AbandoningMessage(
                 this.storageAccountName,
                 this.settings.TaskHubName,
