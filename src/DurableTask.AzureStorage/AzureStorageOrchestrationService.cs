@@ -562,10 +562,8 @@ namespace DurableTask.AzureStorage
                 this.orchestrationSessionManager.AbortAllSessions();
             }
 
-            // A forced app switch can also start the lease manager.
             await this.appLeaseManager.StopAsync();
 
-            // Clients may still need credentials after the worker stops. Dispose stops renewal.
             this.isStarted = false;
         }
 
