@@ -398,7 +398,8 @@ namespace DurableTask.AzureStorage
                 return false;
             }
 
-            // Use the timeout that the queue applied to this receive.
+            // This calculation assumes that the value of ControlQueueVisibilityTimeout did not change
+            // in any meaningful way between the time the message was inserted and now.
             DateTime latestReinsertionTime = queueMessage.NextVisibleOn.Value.Subtract(visibilityTimeout).DateTime;
             return latestReinsertionTime > remoteInstance.CreatedTime;
         }
