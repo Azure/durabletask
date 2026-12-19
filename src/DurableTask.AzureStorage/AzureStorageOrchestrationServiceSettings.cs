@@ -51,6 +51,7 @@ namespace DurableTask.AzureStorage
 
         /// <summary>
         /// Gets or sets the visibility timeout of dequeued control queue messages. The default is 5 minutes.
+        /// During migration, control queues use 30 seconds regardless of this setting.
         /// </summary>
         public TimeSpan ControlQueueVisibilityTimeout { get; set; } = TimeSpan.FromMinutes(5);
 

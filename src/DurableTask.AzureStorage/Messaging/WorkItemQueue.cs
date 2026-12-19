@@ -29,7 +29,7 @@ namespace DurableTask.AzureStorage.Messaging
         {
         }
 
-        protected override TimeSpan MessageVisibilityTimeout => this.settings.WorkItemQueueVisibilityTimeout;
+        internal override TimeSpan MessageVisibilityTimeout => this.settings.WorkItemQueueVisibilityTimeout;
 
         public async Task<MessageData> GetMessageAsync(CancellationToken cancellationToken)
         {
