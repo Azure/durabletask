@@ -40,6 +40,7 @@ namespace DurableTask.AzureStorage.Tests
         public async Task CleanupAsync()
         {
             using AzureStorageOrchestrationService cleanup = new(this.settings);
+            await TestHelpers.BreakAppLeaseAsync(this.settings.TaskHubName);
             await cleanup.DeleteAsync();
             StorageAccountClientProvider provider = this.settings.StorageAccountClientProvider!;
             TableClient control = provider.Table.CreateClient(provider.Table.CreateOptions()).GetTableClient(this.settings.TaskHubName + "MigrationCtrl");

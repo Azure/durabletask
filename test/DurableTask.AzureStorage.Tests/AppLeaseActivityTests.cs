@@ -18,10 +18,10 @@ namespace DurableTask.AzureStorage.Tests
     using System.Reflection;
     using System.Threading;
     using System.Threading.Tasks;
+    using Azure.Core;
+    using Azure.Core.Pipeline;
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
-    using Azure.Storage.Blobs.Models;
-    using Azure.Storage.Blobs.Specialized;
     using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Partitioning;
     using DurableTask.Core;
@@ -240,9 +240,7 @@ namespace DurableTask.AzureStorage.Tests
                 await owner.StartAsync();
                 await WaitForOwnerAsync(owner);
                 await passive.StartAsync();
-                FieldInfo field = typeof(AppLeaseManager).GetField("acquireTask", BindingFlags.Instance | BindingFlags.NonPublic);
-                Assert.IsNotNull(field);
-                Task acquisition = (Task)field.GetValue(GetAppLeaseManager(passive));
+                Task acquisition = GetField<Task>(GetAppLeaseManager(passive), "acquireTask");
                 Assert.IsFalse(acquisition.IsCompleted);
 
                 // 2. Drain must stop acquisition before the worker shuts down.
@@ -298,6 +296,110 @@ namespace DurableTask.AzureStorage.Tests
                 await StopAsync(passive);
                 await StopAsync(owner);
                 await DeleteAndDisposeAsync(taskHubName, owner, cleanupPassive, owner);
+            }
+        }
+
+        [TestMethod]
+        public async Task CanceledAcquisitionDoesNotSkipTheNextAppSwitch()
+        {
+            string taskHubName = GetTaskHubName();
+            AzureStorageOrchestrationServiceSettings settings = CreateSettings(taskHubName, "SecondaryApp", useAppLease: true);
+            PausedLeaseAcquisition acquisition = new();
+            BlobClientOptions options = new();
+            options.AddPolicy(acquisition, HttpPipelinePosition.PerCall);
+            settings.StorageAccountClientProvider = new StorageAccountClientProvider(
+                StorageServiceClientProvider.ForBlob(TestHelpers.GetTestStorageAccountConnectionString(), options),
+                settings.StorageAccountClientProvider.Queue,
+                settings.StorageAccountClientProvider.Table);
+            AzureStorageOrchestrationService service = new(settings);
+            AzureStorageOrchestrationService owner = null;
+
+            try
+            {
+                // 1. Stop the worker before it sees that the lease was granted.
+                await service.StartAsync();
+                await WithTimeoutAsync(acquisition.Granted.Task);
+                AppLeaseManager manager = GetAppLeaseManager(service);
+                CancellationToken starter = GetField<CancellationTokenSource>(manager, "starterTokenSource").Token;
+                Task stop = StopAsync(service);
+                await TestHelpers.WaitFor(() => starter.IsCancellationRequested, TestTimeout);
+                acquisition.Resume.SetResult(true);
+                await stop;
+
+                // 2. Another app takes the lease before we request a switch.
+                await TestHelpers.BreakAppLeaseAsync(taskHubName);
+                owner = CreateService(taskHubName, "PrimaryApp", useAppLease: true);
+                await owner.StartAsync();
+                await WaitForOwnerAsync(owner);
+
+                // 3. The switch must actually give this worker the lease.
+                await service.ForceChangeAppLeaseAsync();
+                using CancellationTokenSource timeout = new(TestTimeout);
+                await manager.WaitForActivityOwnershipAsync(timeout.Token);
+            }
+            finally
+            {
+                acquisition.Resume.TrySetResult(true);
+                await StopAsync(service);
+                await StopAsync(owner);
+                await DeleteAndDisposeAsync(taskHubName, service, service, owner);
+            }
+        }
+
+        [TestMethod]
+        public async Task StopWaitsForRenewalStartedByAnAppSwitch()
+        {
+            string taskHubName = GetTaskHubName();
+            AzureStorageOrchestrationService owner = CreateService(taskHubName, "PrimaryApp", useAppLease: true);
+            AzureStorageOrchestrationService passive = CreateService(taskHubName, "SecondaryApp", useAppLease: true);
+
+            try
+            {
+                // 1. Stop the passive worker while the other app holds the lease.
+                await owner.StartAsync();
+                await WaitForOwnerAsync(owner);
+                await passive.StartAsync();
+                await StopAsync(passive);
+
+                // 2. The switch starts renewal without another call to StartAsync.
+                await passive.ForceChangeAppLeaseAsync();
+                AppLeaseManager manager = GetAppLeaseManager(passive);
+                await TestHelpers.WaitFor(() => GetField<Task>(manager, "renewTask") != null, TestTimeout);
+                Task renewal = GetField<Task>(manager, "renewTask");
+                Assert.IsFalse(renewal.IsCompleted);
+
+                // 3. Stop must wait for the renewer to exit.
+                await StopAsync(passive);
+                Assert.IsTrue(renewal.IsCompleted, "The app was still renewing its lease after shutdown.");
+                await renewal;
+            }
+            finally
+            {
+                await StopAsync(passive);
+                await StopAsync(owner);
+                await DeleteAndDisposeAsync(taskHubName, owner, passive, owner);
+            }
+        }
+
+        sealed class PausedLeaseAcquisition : HttpPipelinePolicy
+        {
+            public TaskCompletionSource<bool> Granted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            public TaskCompletionSource<bool> Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+                => ProcessNext(message, pipeline);
+
+            public override async ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+            {
+                await ProcessNextAsync(message, pipeline);
+                if (!message.Response.IsError &&
+                    message.Request.Uri.Path.EndsWith("-applease", StringComparison.Ordinal) &&
+                    message.Request.Headers.TryGetValue("x-ms-lease-action", out string action) &&
+                    action == "acquire")
+                {
+                    this.Granted.TrySetResult(true);
+                    await this.Resume.Task;
+                }
             }
         }
 
@@ -367,14 +469,14 @@ namespace DurableTask.AzureStorage.Tests
 
         static AppLeaseManager GetAppLeaseManager(AzureStorageOrchestrationService service)
         {
-            FieldInfo field = typeof(AzureStorageOrchestrationService).GetField(
-                "appLeaseManager",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.IsNotNull(field);
+            return GetField<AppLeaseManager>(service, "appLeaseManager");
+        }
 
-            var appLeaseManager = field.GetValue(service) as AppLeaseManager;
-            Assert.IsNotNull(appLeaseManager);
-            return appLeaseManager;
+        static T GetField<T>(object instance, string name)
+        {
+            FieldInfo field = instance.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.IsNotNull(field);
+            return (T)field.GetValue(instance);
         }
 
         static async Task<TaskActivityWorkItem> LockActivityAsync(
@@ -415,21 +517,7 @@ namespace DurableTask.AzureStorage.Tests
             {
                 if (hubService != null)
                 {
-                    var appLeaseContainer = new BlobContainerClient(
-                        TestHelpers.GetTestStorageAccountConnectionString(),
-                        taskHubName.ToLowerInvariant() + "-applease");
-                    if (await appLeaseContainer.ExistsAsync())
-                    {
-                        BlobContainerProperties properties =
-                            (await appLeaseContainer.GetPropertiesAsync()).Value;
-                        if (properties.LeaseStatus == LeaseStatus.Locked)
-                        {
-                            await appLeaseContainer
-                                .GetBlobLeaseClient()
-                                .BreakAsync(TimeSpan.Zero);
-                        }
-                    }
-
+                    await TestHelpers.BreakAppLeaseAsync(taskHubName);
                     await hubService.DeleteAsync();
                 }
             }

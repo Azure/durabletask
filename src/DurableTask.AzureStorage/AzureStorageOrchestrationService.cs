@@ -78,8 +78,6 @@ namespace DurableTask.AzureStorage
         Task statsLoop;
         CancellationTokenSource shutdownSource;
 
-        bool appLeaseManagerStarted;
-
         MigratingAzureStorageClient MigrationClient => this.azureStorageClient as MigratingAzureStorageClient;
 
         internal bool IsMigrationEnding => this.MigrationClient?.IsMigrationEnding == true;
@@ -514,7 +512,6 @@ namespace DurableTask.AzureStorage
             if (!this.IsMigrationEnding)
             {
                 await this.appLeaseManager.StartAsync();
-                this.appLeaseManagerStarted = true;
             }
 
             this.isStarted = true;
@@ -565,11 +562,8 @@ namespace DurableTask.AzureStorage
                 this.orchestrationSessionManager.AbortAllSessions();
             }
 
-            if (this.appLeaseManagerStarted)
-            {
-                await this.appLeaseManager.StopAsync();
-                this.appLeaseManagerStarted = false;
-            }
+            // A forced app switch can also start the lease manager.
+            await this.appLeaseManager.StopAsync();
 
             // Clients may still need credentials after the worker stops. Dispose stops renewal.
             this.isStarted = false;
