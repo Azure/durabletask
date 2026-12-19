@@ -13,6 +13,11 @@
 #nullable enable
 namespace DurableTask.AzureStorage.Tests
 {
+    using Azure;
+    using Azure.Data.Tables;
+    using Azure.Storage.Blobs;
+    using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Blobs.Specialized;
     using DurableTask.Core.Logging;
     using DurableTask.Core.Settings;
     using Microsoft.Extensions.Logging;
@@ -24,6 +29,49 @@ namespace DurableTask.AzureStorage.Tests
 
     static class TestHelpers
     {
+        public static async Task CreateMigrationControlAsync(AzureStorageOrchestrationServiceSettings settings, Guid migrationId)
+        {
+            // Test setup creates the row before starting migration hosts.
+            TrackingServiceClientProvider provider = settings.TrackingServiceClientProvider ?? settings.StorageAccountClientProvider!;
+            TableClient control = provider.Table.CreateClient(provider.Table.CreateOptions()).GetTableClient(settings.TaskHubName + "MigrationCtrl");
+            await control.CreateIfNotExistsAsync();
+            TableEntity row = new(string.Empty, migrationId.ToString("D"))
+            {
+                ["MigrationId"] = migrationId,
+                ["IsDraining"] = false,
+                ["AccessExpiresAt"] = DateTimeOffset.FromUnixTimeSeconds(0),
+            };
+            try
+            {
+                await control.AddEntityAsync(row);
+            }
+            catch (RequestFailedException exception) when (exception.Status == 409 && exception.ErrorCode == "EntityAlreadyExists")
+            {
+                // Preserve an existing row when setup is retried.
+            }
+        }
+
+        public static async Task<DateTimeOffset> BeginMigrationDrainAsync(AzureStorageOrchestrationServiceSettings settings, Guid migrationId)
+        {
+            TrackingServiceClientProvider provider = settings.TrackingServiceClientProvider ?? settings.StorageAccountClientProvider!;
+            AzureStorageMigration migration = new(provider.Table.CreateClient(provider.Table.CreateOptions()), settings.TaskHubName);
+            await CreateMigrationControlAsync(settings, migrationId);
+            while (true)
+            {
+                AzureStorageMigration.Gate gate = await migration.ReadAsync(default, migrationId)
+                    ?? throw new InvalidOperationException("Migration gate disappeared. Source access cannot be restored.");
+                if (gate.IsMigrationEnding)
+                {
+                    return gate.AccessExpiresAt;
+                }
+                gate.IsMigrationEnding = true;
+                if (await migration.TryUpdateAsync(gate, default))
+                {
+                    return gate.AccessExpiresAt;
+                }
+            }
+        }
+
         public static TestOrchestrationHost GetTestOrchestrationHost(
             bool enableExtendedSessions,
             int extendedSessionTimeoutInSeconds = 30,
@@ -70,6 +118,21 @@ namespace DurableTask.AzureStorage.Tests
             };
 
             return settings;
+        }
+
+        public static async Task BreakAppLeaseAsync(string taskHubName)
+        {
+            BlobContainerClient container = new(
+                GetTestStorageAccountConnectionString(),
+                taskHubName.ToLowerInvariant() + "-applease");
+            if (await container.ExistsAsync())
+            {
+                BlobContainerProperties properties = (await container.GetPropertiesAsync()).Value;
+                if (properties.LeaseStatus == LeaseStatus.Locked)
+                {
+                    await container.GetBlobLeaseClient().BreakAsync(TimeSpan.Zero);
+                }
+            }
         }
 
         public static string GetTestStorageAccountConnectionString()

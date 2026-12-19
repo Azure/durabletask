@@ -72,17 +72,33 @@ namespace DurableTask.AzureStorage
         readonly OrchestrationSessionManager orchestrationSessionManager;
         readonly IPartitionManager partitionManager;
         readonly object hubCreationLock;
+        readonly CancellationTokenSource migrationEndingSource;
 
         bool isStarted;
         Task statsLoop;
         CancellationTokenSource shutdownSource;
+
+        MigratingAzureStorageClient MigrationClient => this.azureStorageClient as MigratingAzureStorageClient;
+
+        internal bool IsMigrationEnding => this.MigrationClient?.IsMigrationEnding == true;
 
         /// <summary>
         /// Initializes a new instance of the <see cref="AzureStorageOrchestrationService"/> class.
         /// </summary>
         /// <param name="settings">The settings used to configure the orchestration service.</param>
         public AzureStorageOrchestrationService(AzureStorageOrchestrationServiceSettings settings)
-            : this(settings, null)
+            : this(settings, null, migrationId: null)
+        { }
+
+        /// <summary>
+        /// Initializes the service with live migration enabled for the specified migration attempt.
+        /// </summary>
+        /// <param name="settings">The settings used to configure the orchestration service.</param>
+        /// <param name="migrationId">The ID shared by all source workers and the migration orchestration for this migration attempt.</param>
+        internal AzureStorageOrchestrationService(
+            AzureStorageOrchestrationServiceSettings settings,
+            Guid migrationId)
+            : this(settings, null, migrationId)
         { }
 
         /// <inheritdoc/>
@@ -103,6 +119,13 @@ namespace DurableTask.AzureStorage
         /// <param name="settings">The settings used to configure the orchestration service.</param>
         /// <param name="customInstanceStore">Custom UserDefined Instance store to be used with the AzureStorageOrchestrationService</param>
         public AzureStorageOrchestrationService(AzureStorageOrchestrationServiceSettings settings, IOrchestrationServiceInstanceStore customInstanceStore)
+            : this(settings, customInstanceStore, migrationId: null)
+        { }
+
+        AzureStorageOrchestrationService(
+            AzureStorageOrchestrationServiceSettings settings,
+            IOrchestrationServiceInstanceStore customInstanceStore,
+            Guid? migrationId)
         {
             if (settings == null)
             {
@@ -112,8 +135,13 @@ namespace DurableTask.AzureStorage
             ValidateSettings(settings);
 
             this.settings = settings;
+            this.azureStorageClient = AzureStorageClient.Create(settings, migrationId);
+            if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
+            {
+                this.migrationEndingSource = new CancellationTokenSource();
+                migrationClient.MigrationEnding += this.EnterMigrationEnding;
+            }
 
-            this.azureStorageClient = new AzureStorageClient(settings);
             this.stats = this.azureStorageClient.Stats;
 
             string compressedMessageBlobContainerName = $"{settings.TaskHubName.ToLowerInvariant()}-largemessages";
@@ -185,7 +213,8 @@ namespace DurableTask.AzureStorage
                 this.partitionManager,
                 this.settings.TaskHubName.ToLowerInvariant() + "-applease",
                 this.settings.TaskHubName.ToLowerInvariant() + "-appleaseinfo",
-                this.settings.AppLeaseOptions);
+                this.settings.AppLeaseOptions,
+                this.migrationEndingSource?.Token ?? default);
         }
 
         internal string WorkerId => this.settings.WorkerId;
@@ -299,7 +328,7 @@ namespace DurableTask.AzureStorage
            => new EntityTrackingStoreQueries(
                 this.messageManager,
                 this.trackingStore,
-                this.EnsureTaskHubAsync,
+                this.CreateIfNotExistsAsync,
                 ((IEntityOrchestrationService)this).EntityBackendProperties,
                 this.SendTaskOrchestrationMessageAsync);
 
@@ -345,8 +374,10 @@ namespace DurableTask.AzureStorage
             return this.EnsureTaskHubAsync();
         }
 
-        async Task EnsureTaskHubAsync()
+        async Task EnsureTaskHubAsync(CancellationToken cancellationToken = default)
         {
+            // Client-only hosts can access a cached hub without ever starting a worker.
+            await this.EnsureMigrationAccessAsync(cancellationToken);
             try
             {
                 await this.taskHubCreator.Value;
@@ -398,6 +429,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task CreateAsync(bool recreateInstanceStore)
         {
+            await this.EnsureMigrationAccessAsync();
             if (recreateInstanceStore)
             {
                 await DeleteTrackingStore();
@@ -411,6 +443,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task DeleteAsync(bool deleteInstanceStore)
         {
+            await this.EnsureMigrationAccessAsync();
             var tasks = new List<Task>();
 
             foreach (string partitionId in this.allControlQueues.Keys)
@@ -450,7 +483,18 @@ namespace DurableTask.AzureStorage
             {
                 throw new InvalidOperationException("The orchestration service has already started.");
             }
-            await this.CreateIfNotExistsAsync();
+
+            if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
+            {
+                // A client may have initialized before this worker started.
+                await migrationClient.InitializeMigrationAsync(refresh: true);
+            }
+
+            if (!this.IsMigrationEnding)
+            {
+                await this.CreateIfNotExistsAsync();
+            }
+
             await this.trackingStore.StartAsync();
 
             // Disable nagling to improve storage access latency:
@@ -459,12 +503,43 @@ namespace DurableTask.AzureStorage
             ServicePointManager.FindServicePoint(this.workItemQueue.Uri).UseNagleAlgorithm = false;
 
             this.shutdownSource?.Dispose();
-            this.shutdownSource = new CancellationTokenSource();
+            this.shutdownSource = this.migrationEndingSource == null
+                ? new CancellationTokenSource()
+                : CancellationTokenSource.CreateLinkedTokenSource(this.migrationEndingSource.Token);
             this.statsLoop = Task.Run(() => this.ReportStatsLoop(this.shutdownSource.Token));
 
-            await this.appLeaseManager.StartAsync();
+            // A worker that starts during drain must leave the queues alone.
+            if (!this.IsMigrationEnding)
+            {
+                await this.appLeaseManager.StartAsync();
+            }
 
             this.isStarted = true;
+        }
+
+        void EnterMigrationEnding()
+        {
+            // Stop pending receives and app lease acquisition.
+            this.migrationEndingSource.Cancel();
+
+            foreach (ControlQueue queue in this.allControlQueues.Values)
+            {
+                queue.Release(CloseReason.Shutdown, nameof(EnterMigrationEnding));
+            }
+            this.orchestrationSessionManager.AbortAllSessions();
+        }
+
+        Task EnsureMigrationAccessAsync(CancellationToken cancellationToken = default)
+        {
+            return this.MigrationClient?.EnsureAccessAsync(cancellationToken) ?? Task.CompletedTask;
+        }
+
+        void ThrowIfMigrationEnding()
+        {
+            if (this.IsMigrationEnding)
+            {
+                throw new OrchestrationServiceUnavailableException("Migration is ending. Source storage access is disabled.");
+            }
         }
 
         /// <inheritdoc />
@@ -707,7 +782,8 @@ namespace DurableTask.AzureStorage
         {
             Guid traceActivityId = StartNewLogicalTraceScope(useExisting: true);
 
-            await this.EnsureTaskHubAsync();
+            this.ThrowIfMigrationEnding();
+            await this.EnsureTaskHubAsync(cancellationToken);
 
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.shutdownSource.Token))
             {
@@ -720,6 +796,13 @@ namespace DurableTask.AzureStorage
                     session = await this.orchestrationSessionManager.GetNextSessionAsync(entitiesOnly, linkedCts.Token);
                     if (session == null)
                     {
+                        return null;
+                    }
+
+                    if (this.IsMigrationEnding)
+                    {
+                        // The session may have been added while the worker was stopping.
+                        this.orchestrationSessionManager.AbortAllSessions();
                         return null;
                     }
 
@@ -1175,6 +1258,8 @@ namespace DurableTask.AzureStorage
             TaskMessage continuedAsNewMessage,
             OrchestrationState orchestrationState)
         {
+            this.ThrowIfMigrationEnding();
+
             // for backwards compatibility, we transform timer timestamps to UTC prior to persisting in Azure Storage.
             // see: https://github.com/Azure/durabletask/pull/1138
             foreach (var orchestratorMessage in orchestratorMessages)
@@ -1481,6 +1566,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task RenewTaskOrchestrationWorkItemLockAsync(TaskOrchestrationWorkItem workItem)
         {
+            this.ThrowIfMigrationEnding();
             OrchestrationSession session;
             if (!this.orchestrationSessionManager.TryGetExistingSession(workItem.InstanceId, out session))
             {
@@ -1506,6 +1592,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public Task AbandonTaskOrchestrationWorkItemAsync(TaskOrchestrationWorkItem workItem)
         {
+            this.ThrowIfMigrationEnding();
             OrchestrationSession session;
             if (!this.orchestrationSessionManager.TryGetExistingSession(workItem.InstanceId, out session))
             {
@@ -1549,6 +1636,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public Task ReleaseTaskOrchestrationWorkItemAsync(TaskOrchestrationWorkItem workItem)
         {
+            this.ThrowIfMigrationEnding();
             return this.ReleaseSessionAsync(workItem.InstanceId);
         }
 
@@ -1573,7 +1661,8 @@ namespace DurableTask.AzureStorage
             TimeSpan receiveTimeout,
             CancellationToken cancellationToken)
         {
-            await this.EnsureTaskHubAsync();
+            this.ThrowIfMigrationEnding();
+            await this.EnsureTaskHubAsync(cancellationToken);
 
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.shutdownSource.Token))
             {
@@ -1588,7 +1677,7 @@ namespace DurableTask.AzureStorage
 
                 MessageData message = await this.workItemQueue.GetMessageAsync(linkedCts.Token);
 
-                if (message == null)
+                if (message == null || this.IsMigrationEnding)
                 {
                     // shutting down
                     return null;
@@ -1642,6 +1731,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task CompleteTaskActivityWorkItemAsync(TaskActivityWorkItem workItem, TaskMessage responseTaskMessage)
         {
+            this.ThrowIfMigrationEnding();
             ActivitySession session;
             if (!this.activeActivitySessions.TryGetValue(workItem.Id, out session))
             {
@@ -1684,6 +1774,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task<TaskActivityWorkItem> RenewTaskActivityWorkItemLockAsync(TaskActivityWorkItem workItem)
         {
+            this.ThrowIfMigrationEnding();
             ActivitySession session;
             if (!this.activeActivitySessions.TryGetValue(workItem.Id, out session))
             {
@@ -1710,6 +1801,7 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         public async Task AbandonTaskActivityWorkItemAsync(TaskActivityWorkItem workItem)
         {
+            this.ThrowIfMigrationEnding();
             ActivitySession session;
             if (!this.activeActivitySessions.TryGetValue(workItem.Id, out session))
             {
@@ -1852,6 +1944,8 @@ namespace DurableTask.AzureStorage
         /// <param name="messages">The list of messages to send.</param>
         public Task SendTaskOrchestrationMessageBatchAsync(params TaskMessage[] messages)
         {
+            this.ThrowIfMigrationEnding();
+
             return Task.WhenAll(messages.Select(msg => this.SendTaskOrchestrationMessageAsync(msg)));
         }
 
@@ -1925,7 +2019,7 @@ namespace DurableTask.AzureStorage
         /// <returns>List of <see cref="OrchestrationState"/></returns>
         public async Task<IList<OrchestrationState>> GetOrchestrationStateAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            await this.EnsureTaskHubAsync();
+            await this.EnsureTaskHubAsync(cancellationToken);
             return await this.trackingStore.GetStateAsync(cancellationToken).ToListAsync();
         }
 
@@ -1939,7 +2033,7 @@ namespace DurableTask.AzureStorage
         /// <returns>List of <see cref="OrchestrationState"/></returns>
         public async Task<IList<OrchestrationState>> GetOrchestrationStateAsync(DateTime createdTimeFrom, DateTime? createdTimeTo, IEnumerable<OrchestrationStatus> runtimeStatus, CancellationToken cancellationToken = default(CancellationToken))
         {
-            await this.EnsureTaskHubAsync();
+            await this.EnsureTaskHubAsync(cancellationToken);
             return await this.trackingStore.GetStateAsync(createdTimeFrom, createdTimeTo, runtimeStatus, cancellationToken).ToListAsync();
         }
 
@@ -1955,7 +2049,7 @@ namespace DurableTask.AzureStorage
         /// <returns>List of <see cref="OrchestrationState"/></returns>
         public async Task<DurableStatusQueryResult> GetOrchestrationStateAsync(DateTime createdTimeFrom, DateTime? createdTimeTo, IEnumerable<OrchestrationStatus> runtimeStatus, int top, string continuationToken, CancellationToken cancellationToken = default(CancellationToken))
         {
-            await this.EnsureTaskHubAsync();
+            await this.EnsureTaskHubAsync(cancellationToken);
             Page<OrchestrationState> page = await this.trackingStore
                 .GetStateAsync(createdTimeFrom, createdTimeTo, runtimeStatus, cancellationToken)
                 .AsPages(continuationToken, top)
@@ -1976,7 +2070,7 @@ namespace DurableTask.AzureStorage
         /// <returns>List of <see cref="OrchestrationState"/></returns>
         public async Task<DurableStatusQueryResult> GetOrchestrationStateAsync(OrchestrationInstanceStatusQueryCondition condition, int top, string continuationToken, CancellationToken cancellationToken = default(CancellationToken))
         {
-            await this.EnsureTaskHubAsync();
+            await this.EnsureTaskHubAsync(cancellationToken);
             Page<OrchestrationState> page = await this.trackingStore
                 .GetStateAsync(condition, cancellationToken)
                 .AsPages(continuationToken, top)
@@ -2010,6 +2104,8 @@ namespace DurableTask.AzureStorage
         /// <param name="reason">The reason for rewinding.</param>
         public async Task RewindTaskOrchestrationAsync(string instanceId, string reason)
         {
+            await this.EnsureMigrationAccessAsync();
+
             List<string> queueIds = await this.trackingStore.RewindHistoryAsync(instanceId).ToListAsync();
 
             foreach (string id in queueIds)
@@ -2034,9 +2130,10 @@ namespace DurableTask.AzureStorage
         ///  Forces this app to take the AppLease if this app doesn't already have it. To use this, must be using the AppLease feature by setting UseAppLease to true in host.json.
         /// </summary>
         /// <returns>A task that completes when the steal app message is written to storage and the LeaseManagerStarter Task has been restarted.</returns>
-        public Task ForceChangeAppLeaseAsync()
+        public async Task ForceChangeAppLeaseAsync()
         {
-            return this.appLeaseManager.ForceChangeAppLeaseAsync();
+            await this.EnsureMigrationAccessAsync();
+            await this.appLeaseManager.ForceChangeAppLeaseAsync();
         }
 
         /// <summary>
@@ -2047,6 +2144,8 @@ namespace DurableTask.AzureStorage
         /// <returns>String with formatted JSON array representing the execution history.</returns>
         public async Task<string> GetOrchestrationHistoryAsync(string instanceId, string executionId)
         {
+            await this.EnsureMigrationAccessAsync();
+
             OrchestrationHistory history = await this.trackingStore.GetHistoryEventsAsync(
                 instanceId,
                 executionId,
@@ -2059,9 +2158,11 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <param name="instanceId">Instance ID of the orchestration.</param>
         /// <returns>Class containing number of storage requests sent, along with instances and rows deleted/purged</returns>
-        public Task<PurgeHistoryResult> PurgeInstanceHistoryAsync(string instanceId)
+        public async Task<PurgeHistoryResult> PurgeInstanceHistoryAsync(string instanceId)
         {
-            return this.trackingStore.PurgeInstanceHistoryAsync(instanceId);
+            await this.EnsureMigrationAccessAsync();
+
+            return await this.trackingStore.PurgeInstanceHistoryAsync(instanceId);
         }
 
         /// <summary>
@@ -2071,9 +2172,11 @@ namespace DurableTask.AzureStorage
         /// <param name="createdTimeTo">CreatedTime of orchestrations. Purges history less than this value.</param>
         /// <param name="runtimeStatus">RuntimeStatus of orchestrations. You can specify several statuses.</param>
         /// <returns>Class containing number of storage requests sent, along with instances and rows deleted/purged</returns>
-        public Task<PurgeHistoryResult> PurgeInstanceHistoryAsync(DateTime createdTimeFrom, DateTime? createdTimeTo, IEnumerable<OrchestrationStatus> runtimeStatus)
+        public async Task<PurgeHistoryResult> PurgeInstanceHistoryAsync(DateTime createdTimeFrom, DateTime? createdTimeTo, IEnumerable<OrchestrationStatus> runtimeStatus)
         {
-            return this.trackingStore.PurgeInstanceHistoryAsync(createdTimeFrom, createdTimeTo, runtimeStatus);
+            await this.EnsureMigrationAccessAsync();
+
+            return await this.trackingStore.PurgeInstanceHistoryAsync(createdTimeFrom, createdTimeTo, runtimeStatus);
         }
 
         /// <inheritdoc />
@@ -2086,6 +2189,8 @@ namespace DurableTask.AzureStorage
         /// <inheritdoc />
         async Task<PurgeResult> IOrchestrationServicePurgeClient.PurgeInstanceStateAsync(PurgeInstanceFilter purgeInstanceFilter)
         {
+            await this.EnsureMigrationAccessAsync();
+
             PurgeHistoryResult storagePurgeHistoryResult;
             if (purgeInstanceFilter.Timeout.HasValue)
             {
@@ -2124,6 +2229,8 @@ namespace DurableTask.AzureStorage
             TimeSpan timeout,
             CancellationToken cancellationToken)
         {
+            await this.EnsureMigrationAccessAsync(cancellationToken);
+
             if (string.IsNullOrWhiteSpace(instanceId))
             {
                 throw new ArgumentException(nameof(instanceId));
@@ -2177,9 +2284,10 @@ namespace DurableTask.AzureStorage
         /// </summary>
         /// <param name="thresholdDateTimeUtc">Threshold date time in UTC</param>
         /// <param name="timeRangeFilterType">What to compare the threshold date time against</param>
-        public Task PurgeOrchestrationHistoryAsync(DateTime thresholdDateTimeUtc, OrchestrationStateTimeRangeFilterType timeRangeFilterType)
+        public async Task PurgeOrchestrationHistoryAsync(DateTime thresholdDateTimeUtc, OrchestrationStateTimeRangeFilterType timeRangeFilterType)
         {
-            return this.trackingStore.PurgeHistoryAsync(thresholdDateTimeUtc, timeRangeFilterType);
+            await this.EnsureMigrationAccessAsync();
+            await this.trackingStore.PurgeHistoryAsync(thresholdDateTimeUtc, timeRangeFilterType);
         }
 
         /// <summary>
@@ -2239,6 +2347,14 @@ namespace DurableTask.AzureStorage
         /// </summary>
         public void Dispose()
         {
+            if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
+            {
+                migrationClient.MigrationEnding -= this.EnterMigrationEnding;
+                // A drain callback may still be using the cancellation source.
+                migrationClient.StopMigrationTokenRefreshAsync().GetAwaiter().GetResult();
+                this.migrationEndingSource.Dispose();
+            }
+
             this.orchestrationSessionManager.Dispose();
         }
 
