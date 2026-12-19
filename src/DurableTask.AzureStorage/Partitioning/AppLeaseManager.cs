@@ -38,6 +38,7 @@ namespace DurableTask.AzureStorage.Partitioning
         readonly string workerName;
         readonly string appName;
         readonly bool appLeaseIsEnabled;
+        readonly CancellationToken migrationEnding;
         readonly BlobContainer appLeaseContainer;
         readonly Blob appLeaseInfoBlob;
         readonly string appLeaseId;
@@ -58,13 +59,15 @@ namespace DurableTask.AzureStorage.Partitioning
             IPartitionManager partitionManager,
             string appLeaseContainerName,
             string appLeaseInfoBlobName,
-            AppLeaseOptions options)
+            AppLeaseOptions options,
+            CancellationToken migrationEnding)
         {
             this.azureStorageClient = azureStorageClient;
             this.partitionManager = partitionManager;
             this.appLeaseContainerName = appLeaseContainerName;
             this.appLeaseInfoBlobName = appLeaseInfoBlobName;
             this.options = options;
+            this.migrationEnding = migrationEnding;
 
             this.storageAccountName = this.azureStorageClient.BlobAccountName;
             this.settings = this.azureStorageClient.Settings;
@@ -141,12 +144,20 @@ namespace DurableTask.AzureStorage.Partitioning
                 TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
+        CancellationTokenSource CreateStarterTokenSource()
+        {
+            // Drain must also wake a worker waiting for another app's lease.
+            return this.migrationEnding.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(this.migrationEnding)
+                : new CancellationTokenSource();
+        }
+
         public async Task StartAsync()
         {
             if (!this.appLeaseIsEnabled)
             {
                 this.SetActivityOwnership(ownsLease: true);
-                this.starterTokenSource = new CancellationTokenSource();
+                this.starterTokenSource = this.CreateStarterTokenSource();
 
                 await Task.Factory.StartNew(() => this.PartitionManagerStarter(this.starterTokenSource.Token));
             }
@@ -190,7 +201,7 @@ namespace DurableTask.AzureStorage.Partitioning
                 await this.acquireTask;
             }
 
-            this.starterTokenSource = new CancellationTokenSource();
+            this.starterTokenSource = this.CreateStarterTokenSource();
             this.acquireTask = await Task.Factory.StartNew(() => this.AppLeaseManagerStarter(this.starterTokenSource.Token));
         }
 
@@ -200,9 +211,10 @@ namespace DurableTask.AzureStorage.Partitioning
             {
                 try
                 {
-                    while (!await this.TryAcquireAppLeaseAsync())
+                    if (!await this.TryAcquireAppLeaseAsync(cancellationToken))
                     {
                         await Task.Delay(this.settings.AppLeaseOptions.AcquireInterval, cancellationToken);
+                        continue;
                     }
 
                     await this.StartAppLeaseAsync();
@@ -227,14 +239,16 @@ namespace DurableTask.AzureStorage.Partitioning
 
         public async Task StopAsync()
         {
-            this.SetActivityOwnership(ownsLease: false);
-
-            if (this.starterTokenSource != null)
+            // A worker that starts during drain skips the lease manager.
+            if (this.starterTokenSource == null)
             {
-                this.starterTokenSource.Cancel();
-                this.starterTokenSource.Dispose();
-                this.starterTokenSource = null;
+                return;
             }
+
+            this.SetActivityOwnership(ownsLease: false);
+            this.starterTokenSource.Cancel();
+            this.starterTokenSource.Dispose();
+            this.starterTokenSource = null;
 
             if (this.acquireTask != null)
             {
@@ -349,9 +363,9 @@ namespace DurableTask.AzureStorage.Partitioning
             this.leaseRenewerCancellationTokenSource?.Dispose();
         }
 
-        async Task<bool> TryAcquireAppLeaseAsync()
+        async Task<bool> TryAcquireAppLeaseAsync(CancellationToken cancellationToken)
         {
-            AppLeaseInfo appLeaseInfo = await this.GetAppLeaseInfoAsync();
+            AppLeaseInfo appLeaseInfo = await this.GetAppLeaseInfoAsync(cancellationToken);
 
             bool leaseAcquired;
             if (appLeaseInfo.DesiredSwapId == this.appLeaseId)
@@ -363,6 +377,8 @@ namespace DurableTask.AzureStorage.Partitioning
                 leaseAcquired = await this.TryAcquireLeaseAsync();
             }
 
+            // If startup was canceled, the next app switch still needs to request the lease.
+            cancellationToken.ThrowIfCancellationRequested();
             this.isLeaseOwner = leaseAcquired;
 
             return leaseAcquired;
@@ -630,11 +646,11 @@ namespace DurableTask.AzureStorage.Partitioning
             }
         }
 
-        async Task<AppLeaseInfo> GetAppLeaseInfoAsync()
+        async Task<AppLeaseInfo> GetAppLeaseInfoAsync(CancellationToken cancellationToken = default)
         {
-            if (await this.appLeaseInfoBlob.ExistsAsync())
+            if (await this.appLeaseInfoBlob.ExistsAsync(cancellationToken))
             {
-                string serializedEventHubInfo = await this.appLeaseInfoBlob.DownloadTextAsync();
+                string serializedEventHubInfo = await this.appLeaseInfoBlob.DownloadTextAsync(cancellationToken);
                 return Utils.DeserializeFromJson<AppLeaseInfo>(serializedEventHubInfo);
             }
 

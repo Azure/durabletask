@@ -107,13 +107,20 @@ namespace DurableTask.AzureStorage.Storage
             }
         }
 
-        public Task StopRefreshing()
+        public async Task StopRefreshing()
         {
+            Task renewal;
             lock (this.sync)
             {
                 this.renewalSource?.Cancel();
-                return this.renewalTask;
+                renewal = this.renewalTask;
             }
+
+            await renewal.ConfigureAwait(false);
+
+            // A 403 retry can also be running the drain callback.
+            await this.refreshLock.WaitAsync().ConfigureAwait(false);
+            this.refreshLock.Release();
         }
 
         async Task RunAsync(CancellationToken cancellationToken)

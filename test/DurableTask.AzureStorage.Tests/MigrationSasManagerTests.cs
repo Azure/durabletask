@@ -608,6 +608,56 @@ namespace DurableTask.AzureStorage.Tests
         }
 
         [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        [Timeout(15000)]
+        public async Task StorageClients_StopWaitsForDrainCallback(bool refreshAfter403)
+        {
+            // 1. Pause the drain callback.
+            using StorageResponses storage = new(sharedKey: true);
+            MigratingAzureStorageClient client = storage.CreateMigratingClient();
+            TaskCompletionSource<bool> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            using ManualResetEventSlim release = new();
+            client.MigrationEnding += () =>
+            {
+                entered.SetResult(true);
+                release.Wait();
+            };
+
+            await client.InitializeMigrationAsync();
+            Task request = Task.CompletedTask;
+            try
+            {
+                // 2. Let either a failed request or the renewal loop discover drain.
+                if (refreshAfter403)
+                {
+                    await client.StopMigrationTokenRefreshAsync();
+                    storage.WorkloadFailures = 1;
+                    storage.BeforeWorkloadFailure = storage.EndAsync;
+                    Func<Task> write = CachedWrites(client)[0];
+                    request = Task.Run(() => Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(write));
+                }
+                else
+                {
+                    await storage.EndAsync();
+                }
+
+                // 3. Shutdown must wait for the callback in both cases.
+                await entered.Task;
+                Task stopping = client.StopMigrationTokenRefreshAsync();
+                Assert.IsFalse(stopping.IsCompleted);
+                release.Set();
+                await stopping;
+            }
+            finally
+            {
+                release.Set();
+                await client.StopMigrationTokenRefreshAsync();
+                await request;
+            }
+        }
+
+        [DataTestMethod]
         [DataRow(false, false)]
         [DataRow(true, false)]
         [DataRow(false, true)]

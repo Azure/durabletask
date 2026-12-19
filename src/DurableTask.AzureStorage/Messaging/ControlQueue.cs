@@ -45,6 +45,8 @@ namespace DurableTask.AzureStorage.Messaging
 
         public bool IsReleased { get; private set; }
 
+        public bool IsMigrationEnding => this.azureStorageClient is MigratingAzureStorageClient { IsMigrationEnding: true };
+
         protected override TimeSpan MessageVisibilityTimeout => this.settings.ControlQueueVisibilityTimeout;
 
         protected override int MaximumAbandonDelayInSeconds => this.settings.IsMigrationActive

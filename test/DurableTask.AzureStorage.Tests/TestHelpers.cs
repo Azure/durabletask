@@ -1,4 +1,4 @@
-//  ----------------------------------------------------------------------------------
+﻿//  ----------------------------------------------------------------------------------
 //  Copyright Microsoft Corporation
 //  Licensed under the Apache License, Version 2.0 (the "License");
 //  you may not use this file except in compliance with the License.
@@ -15,6 +15,9 @@ namespace DurableTask.AzureStorage.Tests
 {
     using Azure;
     using Azure.Data.Tables;
+    using Azure.Storage.Blobs;
+    using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Blobs.Specialized;
     using DurableTask.Core.Logging;
     using DurableTask.Core.Settings;
     using Microsoft.Extensions.Logging;
@@ -116,6 +119,21 @@ namespace DurableTask.AzureStorage.Tests
             };
 
             return settings;
+        }
+
+        public static async Task BreakAppLeaseAsync(string taskHubName)
+        {
+            BlobContainerClient container = new(
+                GetTestStorageAccountConnectionString(),
+                taskHubName.ToLowerInvariant() + "-applease");
+            if (await container.ExistsAsync())
+            {
+                BlobContainerProperties properties = (await container.GetPropertiesAsync()).Value;
+                if (properties.LeaseStatus == LeaseStatus.Locked)
+                {
+                    await container.GetBlobLeaseClient().BreakAsync(TimeSpan.Zero);
+                }
+            }
         }
 
         public static string GetTestStorageAccountConnectionString()

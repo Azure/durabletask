@@ -73,12 +73,11 @@ namespace DurableTask.AzureStorage
         readonly OrchestrationSessionManager orchestrationSessionManager;
         readonly IPartitionManager partitionManager;
         readonly object hubCreationLock;
+        readonly CancellationTokenSource migrationEndingSource;
 
         bool isStarted;
         Task statsLoop;
         CancellationTokenSource shutdownSource;
-
-        bool appLeaseManagerStarted;
 
         MigratingAzureStorageClient MigrationClient => this.azureStorageClient as MigratingAzureStorageClient;
 
@@ -147,6 +146,7 @@ namespace DurableTask.AzureStorage
             this.azureStorageClient = AzureStorageClient.Create(settings, migrationId);
             if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
             {
+                this.migrationEndingSource = new CancellationTokenSource();
                 migrationClient.MigrationEnding += this.EnterMigrationEnding;
             }
 
@@ -227,7 +227,8 @@ namespace DurableTask.AzureStorage
                 this.partitionManager,
                 this.settings.TaskHubName.ToLowerInvariant() + "-applease",
                 this.settings.TaskHubName.ToLowerInvariant() + "-appleaseinfo",
-                this.settings.AppLeaseOptions);
+                this.settings.AppLeaseOptions,
+                this.migrationEndingSource?.Token ?? default);
         }
 
         internal string WorkerId => this.settings.WorkerId;
@@ -525,14 +526,15 @@ namespace DurableTask.AzureStorage
             ServicePointManager.FindServicePoint(this.workItemQueue.Uri).UseNagleAlgorithm = false;
 
             this.shutdownSource?.Dispose();
-            this.shutdownSource = new CancellationTokenSource();
+            this.shutdownSource = this.migrationEndingSource == null
+                ? new CancellationTokenSource()
+                : CancellationTokenSource.CreateLinkedTokenSource(this.migrationEndingSource.Token);
             this.statsLoop = Task.Run(() => this.ReportStatsLoop(this.shutdownSource.Token));
 
             // A worker that starts during drain must leave the queues alone.
             if (!this.IsMigrationEnding)
             {
                 await this.appLeaseManager.StartAsync();
-                this.appLeaseManagerStarted = true;
             }
 
             this.isStarted = true;
@@ -540,11 +542,8 @@ namespace DurableTask.AzureStorage
 
         void EnterMigrationEnding()
         {
-            // Wake workers that are already waiting for a message.
-            if (this.isStarted)
-            {
-                this.shutdownSource.Cancel();
-            }
+            // Stop pending receives and app lease acquisition.
+            this.migrationEndingSource.Cancel();
 
             foreach (ControlQueue queue in this.allControlQueues.Values)
             {
@@ -586,13 +585,7 @@ namespace DurableTask.AzureStorage
                 this.orchestrationSessionManager.AbortAllSessions();
             }
 
-            if (this.appLeaseManagerStarted)
-            {
-                await this.appLeaseManager.StopAsync();
-                this.appLeaseManagerStarted = false;
-            }
-
-            // Clients may still need credentials after the worker stops. Dispose stops renewal.
+            await this.appLeaseManager.StopAsync();
             this.isStarted = false;
         }
 
@@ -812,11 +805,7 @@ namespace DurableTask.AzureStorage
         {
             Guid traceActivityId = StartNewLogicalTraceScope(useExisting: true);
 
-            if (this.IsMigrationEnding)
-            {
-                return null;
-            }
-
+            this.ThrowIfMigrationEnding();
             await this.EnsureTaskHubAsync(cancellationToken);
 
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.shutdownSource.Token))
@@ -1686,11 +1675,7 @@ namespace DurableTask.AzureStorage
             TimeSpan receiveTimeout,
             CancellationToken cancellationToken)
         {
-            if (this.IsMigrationEnding)
-            {
-                return null;
-            }
-
+            this.ThrowIfMigrationEnding();
             await this.EnsureTaskHubAsync(cancellationToken);
 
             using (var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, this.shutdownSource.Token))
@@ -2381,7 +2366,9 @@ namespace DurableTask.AzureStorage
             if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
             {
                 migrationClient.MigrationEnding -= this.EnterMigrationEnding;
-                _ = migrationClient.StopMigrationTokenRefreshAsync();
+                // A drain callback may still be using the cancellation source.
+                migrationClient.StopMigrationTokenRefreshAsync().GetAwaiter().GetResult();
+                this.migrationEndingSource.Dispose();
             }
 
             this.orchestrationSessionManager.Dispose();

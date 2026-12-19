@@ -101,9 +101,12 @@ namespace DurableTask.AzureStorage.Messaging
         public async Task<IList<TaskMessage>> FetchNewOrchestrationMessagesAsync(
             TaskOrchestrationWorkItem workItem)
         {
-            if (!await this.messagesAvailableEvent.WaitAsync(this.idleTimeout, this.shutdownToken))
+            // A buffered message can wake the session even after migration drain cancels the wait.
+            // In that case explicitly check for migration ending
+            if (!await this.messagesAvailableEvent.WaitAsync(this.idleTimeout, this.shutdownToken)
+                || this.ControlQueue.IsMigrationEnding)
             {
-                return null; // timed-out or shutting down
+                return null; // timed-out or shutting down or migration ending
             }
 
             this.StartNewLogicalTraceScope();
