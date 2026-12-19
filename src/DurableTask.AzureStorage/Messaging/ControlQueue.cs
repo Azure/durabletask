@@ -27,7 +27,7 @@ namespace DurableTask.AzureStorage.Messaging
     class ControlQueue : TaskHubQueue, IDisposable
     {
         // The migration coordinator waits for hidden control messages before draining the queue.
-        // Reduce the visiblity timeout to make the drain-wait minimal
+        // Reduce the visibility timeout to make the drain-wait minimal
         const int MigrationVisibilityTimeoutSeconds = 30;
 
         static readonly List<MessageData> EmptyMessageList = new List<MessageData>();
