@@ -26,6 +26,10 @@ namespace DurableTask.AzureStorage.Messaging
 
     class ControlQueue : TaskHubQueue, IDisposable
     {
+        // The migration coordinator waits for hidden control messages before draining the queue.
+        // Reduce the visibility timeout to make the drain-wait minimal
+        const int MigrationVisibilityTimeoutSeconds = 30;
+
         static readonly List<MessageData> EmptyMessageList = new List<MessageData>();
 
         readonly CancellationTokenSource releaseTokenSource;
@@ -47,11 +51,13 @@ namespace DurableTask.AzureStorage.Messaging
 
         public bool IsMigrationEnding => this.azureStorageClient is MigratingAzureStorageClient { IsMigrationEnding: true };
 
-        protected override TimeSpan MessageVisibilityTimeout => this.settings.ControlQueueVisibilityTimeout;
+        internal override TimeSpan MessageVisibilityTimeout => this.azureStorageClient is MigratingAzureStorageClient
+            ? TimeSpan.FromSeconds(MigrationVisibilityTimeoutSeconds)
+            : this.settings.ControlQueueVisibilityTimeout;
 
-        protected override int MaximumAbandonDelayInSeconds => this.settings.IsMigrationActive
-            ? AzureStorageOrchestrationServiceSettings.MigrationControlQueueVisibilityTimeoutSeconds
-            : base.MaximumAbandonDelayInSeconds;
+        protected override int MaximumPoisonMessageVisibilityTimeoutInSeconds => this.azureStorageClient is MigratingAzureStorageClient
+            ? MigrationVisibilityTimeoutSeconds
+            : base.MaximumPoisonMessageVisibilityTimeoutInSeconds;
 
         public async Task<IReadOnlyList<MessageData>> GetMessagesAsync(CancellationToken cancellationToken)
         {
@@ -87,7 +93,7 @@ namespace DurableTask.AzureStorage.Messaging
                     {
                         IEnumerable<QueueMessage> batch = await this.storageQueue.GetMessagesAsync(
                             this.settings.ControlQueueBatchSize,
-                            this.settings.ControlQueueVisibilityTimeout,
+                            this.MessageVisibilityTimeout,
                             linkedCts.Token);
 
                         if (!batch.Any())

@@ -67,15 +67,7 @@ namespace DurableTask.AzureStorage.Tests
             {
                 using (var setup = new AzureStorageOrchestrationService(this.settings))
                 {
-                    try
-                    {
-                        await setup.CreateAsync();
-                    }
-                    finally
-                    {
-                        // Setup deletes old test data outside migration, but shares the worker's settings.
-                        this.settings.IsMigrationActive = true;
-                    }
+                    await setup.CreateAsync();
                 }
                 await TestHelpers.CreateMigrationControlAsync(this.settings, this.MigrationId);
             }

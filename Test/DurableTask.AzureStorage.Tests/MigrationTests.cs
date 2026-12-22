@@ -79,7 +79,7 @@ namespace DurableTask.AzureStorage.Tests
                 await service.StartAsync();
                 started = true;
                 TimeSpan controlTimeout = migrating ? TimeSpan.FromSeconds(30) : configuredTimeout;
-                Assert.AreEqual(controlTimeout, settings.ControlQueueVisibilityTimeout);
+                Assert.AreEqual(configuredTimeout, settings.ControlQueueVisibilityTimeout);
                 Assert.AreEqual(configuredTimeout, settings.WorkItemQueueVisibilityTimeout);
                 await control.CreateIfNotExistsAsync();
                 await activity.CreateIfNotExistsAsync();
@@ -136,7 +136,7 @@ namespace DurableTask.AzureStorage.Tests
                     await TestHelpers.BeginMigrationDrainAsync(settings, migrationId);
                     await service.StartAsync();
                     started = true;
-                    Assert.AreEqual(TimeSpan.FromSeconds(30), settings.ControlQueueVisibilityTimeout);
+                    Assert.AreEqual(configuredTimeout, settings.ControlQueueVisibilityTimeout);
                 }
             }
             finally

@@ -136,13 +136,6 @@ namespace DurableTask.AzureStorage
             ValidateSettings(settings);
 
             this.settings = settings;
-            this.settings.IsMigrationActive = migrationId.HasValue;
-            if (migrationId.HasValue)
-            {
-                this.settings.ControlQueueVisibilityTimeout = TimeSpan.FromSeconds(
-                    AzureStorageOrchestrationServiceSettings.MigrationControlQueueVisibilityTimeoutSeconds);
-            }
-
             this.azureStorageClient = AzureStorageClient.Create(settings, migrationId);
             if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
             {
@@ -1600,7 +1593,7 @@ namespace DurableTask.AzureStorage
                 this.settings.MaxStorageOperationConcurrency,
                 message => controlQueue.RenewMessageAsync(message, session));
 
-            workItem.LockedUntilUtc = DateTime.UtcNow.Add(this.settings.ControlQueueVisibilityTimeout);
+            workItem.LockedUntilUtc = DateTime.UtcNow.Add(controlQueue.MessageVisibilityTimeout);
         }
 
         /// <inheritdoc />

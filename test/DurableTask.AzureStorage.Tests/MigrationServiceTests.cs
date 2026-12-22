@@ -14,12 +14,15 @@
 namespace DurableTask.AzureStorage.Tests
 {
     using System;
+    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
+    using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
     using DurableTask.Core;
     using DurableTask.Core.Entities;
+    using DurableTask.Core.History;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
 
     [TestClass]
@@ -45,6 +48,86 @@ namespace DurableTask.AzureStorage.Tests
             StorageAccountClientProvider provider = this.settings.StorageAccountClientProvider!;
             TableClient control = provider.Table.CreateClient(provider.Table.CreateOptions()).GetTableClient(this.settings.TaskHubName + "MigrationCtrl");
             await control.DeleteAsync();
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ControlQueueVisibility_MigrationCapsReceivesRenewalsAndAbandons(bool migrating)
+        {
+            // 1. Create the queues without starting any listeners.
+            TimeSpan configured = TimeSpan.FromMinutes(2);
+            this.settings.ControlQueueVisibilityTimeout = configured;
+            this.settings.WorkItemQueueVisibilityTimeout = configured;
+            using AzureStorageOrchestrationService service = migrating
+                ? new AzureStorageOrchestrationService(this.settings, this.migrationId)
+                : new AzureStorageOrchestrationService(this.settings);
+            await service.CreateIfNotExistsAsync();
+            ControlQueue control = service.AllControlQueues.Single();
+            WorkItemQueue activity = service.WorkItemQueue;
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+            TaskMessage taskMessage = new()
+            {
+                OrchestrationInstance = new OrchestrationInstance { InstanceId = "target", ExecutionId = "execution" },
+                Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+            };
+            await control.AddMessageAsync(taskMessage, taskMessage.OrchestrationInstance);
+            await activity.AddMessageAsync(taskMessage, taskMessage.OrchestrationInstance);
+
+            // 2. Check the deadlines returned by Storage on receive and renewal.
+            TimeSpan expected = migrating ? TimeSpan.FromSeconds(30) : configured;
+            DateTimeOffset before = DateTimeOffset.UtcNow;
+            MessageData message = (await control.GetMessagesAsync(timeout.Token)).Single();
+            AssertVisibility(message.OriginalQueueMessage.NextVisibleOn!.Value, before, expected);
+            before = DateTimeOffset.UtcNow;
+            await control.RenewMessageAsync(message, session: null!);
+            AssertVisibility(message.OriginalQueueMessage.NextVisibleOn!.Value, before, expected);
+
+            // 3. Both abandon paths must cap long delays and keep shorter ones.
+            foreach ((long count, int seconds) in new[] { (1L, 2), (5L, 32), (10L, 600), (long.MaxValue, 600) })
+            {
+                SetDequeueCount(message, count);
+                TimeSpan delay = TimeSpan.FromSeconds(migrating ? Math.Min(30, seconds) : seconds);
+                before = DateTimeOffset.UtcNow;
+                await control.AbandonMessageAsync(message, "Testing control message backoff.");
+                AssertVisibility(message.OriginalQueueMessage.NextVisibleOn!.Value, before, delay);
+
+                // A message that fails to deserialize is abandoned using the raw receipt.
+                before = DateTimeOffset.UtcNow;
+                UpdateReceipt? receipt = await control.AbandonMessageAsync(
+                    message.OriginalQueueMessage,
+                    "Testing raw control message backoff.");
+                Assert.IsNotNull(receipt);
+                AssertVisibility(receipt.NextVisibleOn, before, delay);
+                message.Update(receipt);
+            }
+
+            // 4. Activity messages and the caller's settings keep their original timeouts.
+            before = DateTimeOffset.UtcNow;
+            MessageData work = await activity.GetMessageAsync(timeout.Token);
+            AssertVisibility(work.OriginalQueueMessage.NextVisibleOn!.Value, before, configured);
+            SetDequeueCount(work, 10);
+            before = DateTimeOffset.UtcNow;
+            await activity.AbandonMessageAsync(work, "Testing activity backoff.");
+            AssertVisibility(work.OriginalQueueMessage.NextVisibleOn!.Value, before, TimeSpan.FromMinutes(10));
+            Assert.AreEqual(configured, this.settings.ControlQueueVisibilityTimeout);
+
+            static void SetDequeueCount(MessageData message, long count)
+            {
+                QueueMessage original = message.OriginalQueueMessage;
+                message.OriginalQueueMessage = QueuesModelFactory.QueueMessage(
+                    original.MessageId,
+                    original.PopReceipt,
+                    original.Body,
+                    count);
+            }
+
+            static void AssertVisibility(DateTimeOffset nextVisible, DateTimeOffset before, TimeSpan expected)
+            {
+                // Storage timestamps have second precision.
+                Assert.IsTrue(nextVisible >= before.Add(expected).AddSeconds(-1), $"Visibility {nextVisible:O} was too short for {expected}.");
+                Assert.IsTrue(nextVisible <= DateTimeOffset.UtcNow.Add(expected), $"Visibility {nextVisible:O} exceeded {expected}.");
+            }
         }
 
         [DataTestMethod]
