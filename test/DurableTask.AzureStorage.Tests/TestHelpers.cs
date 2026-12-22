@@ -18,7 +18,6 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
     using Azure.Storage.Blobs.Specialized;
-    using Azure.Storage.Queues;
     using DurableTask.Core.Logging;
     using DurableTask.Core.Settings;
     using Microsoft.Extensions.Logging;
@@ -50,21 +49,6 @@ namespace DurableTask.AzureStorage.Tests
             {
                 // Preserve an existing row when setup is retried.
             }
-        }
-
-        public static async Task DeleteMigrationResourcesAsync(AzureStorageOrchestrationServiceSettings settings)
-        {
-            StorageAccountClientProvider provider = settings.StorageAccountClientProvider!;
-            QueueServiceClient queues = provider.Queue.CreateClient(provider.Queue.CreateOptions());
-            for (int index = 0; index < settings.PartitionCount; index++)
-            {
-                string name = AzureStorageOrchestrationService.GetModifiedInstancesQueueName(settings.TaskHubName, index);
-                await queues.GetQueueClient(name).DeleteIfExistsAsync();
-            }
-
-            TrackingServiceClientProvider tracking = settings.TrackingServiceClientProvider ?? provider;
-            TableClient control = tracking.Table.CreateClient(tracking.Table.CreateOptions()).GetTableClient(settings.TaskHubName + "MigrationCtrl");
-            await control.DeleteAsync();
         }
 
         public static async Task<DateTimeOffset> BeginMigrationDrainAsync(AzureStorageOrchestrationServiceSettings settings, Guid migrationId)

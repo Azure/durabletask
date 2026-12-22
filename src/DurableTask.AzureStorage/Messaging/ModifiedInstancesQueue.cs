@@ -13,7 +13,6 @@
 #nullable enable
 namespace DurableTask.AzureStorage.Messaging
 {
-    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
     using DurableTask.AzureStorage.Storage;
@@ -38,14 +37,6 @@ namespace DurableTask.AzureStorage.Messaging
         }
 
         /// <summary>
-        /// Creates missing queues without clearing existing notifications.
-        /// </summary>
-        public Task CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
-        {
-            return Task.WhenAll(this.queues.Select(queue => queue.CreateIfNotExistsAsync(cancellationToken)));
-        }
-
-        /// <summary>
         /// The coordinator uses the sequence number to check whether the source write has committed.
         /// </summary>
         public Task AddInstanceAsync(
@@ -59,8 +50,7 @@ namespace DurableTask.AzureStorage.Messaging
                 SequenceNumber = sequenceNumber,
             });
 
-            // Use the same partition as the instance's control queue.
-            uint partitionIndex = Fnv1aHashHelper.ComputeHash(instanceId) % (uint)this.queues.Length;
+            int partitionIndex = AzureStorageOrchestrationService.GetQueuePartitionIndex(instanceId, this.queues.Length);
             return this.queues[partitionIndex].AddMessageAsync(
                 message,
                 visibilityDelay: null,

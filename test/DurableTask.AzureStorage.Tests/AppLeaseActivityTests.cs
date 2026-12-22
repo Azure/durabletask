@@ -20,6 +20,7 @@ namespace DurableTask.AzureStorage.Tests
     using System.Threading.Tasks;
     using Azure.Core;
     using Azure.Core.Pipeline;
+    using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Partitioning;
@@ -254,7 +255,8 @@ namespace DurableTask.AzureStorage.Tests
                 await StopAsync(passive);
                 await StopAsync(owner);
                 await DeleteAndDisposeAsync(taskHubName, owner, passive, owner);
-                await TestHelpers.DeleteMigrationResourcesAsync(settings);
+                TableClient control = new(TestHelpers.GetTestStorageAccountConnectionString(), taskHubName + "MigrationCtrl");
+                await control.DeleteAsync();
             }
         }
 

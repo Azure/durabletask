@@ -17,6 +17,7 @@ namespace DurableTask.AzureStorage.Tests
     using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
+    using Azure.Data.Tables;
     using Azure.Storage.Queues;
     using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
@@ -47,39 +48,36 @@ namespace DurableTask.AzureStorage.Tests
             using AzureStorageOrchestrationService cleanup = new(this.settings);
             await TestHelpers.BreakAppLeaseAsync(this.settings.TaskHubName);
             await cleanup.DeleteAsync();
-            await TestHelpers.DeleteMigrationResourcesAsync(this.settings);
+            StorageAccountClientProvider provider = this.settings.StorageAccountClientProvider!;
+            TableClient control = provider.Table.CreateClient(provider.Table.CreateOptions()).GetTableClient(this.settings.TaskHubName + "MigrationCtrl");
+            await control.DeleteAsync();
+
+            for (int index = 0; index < this.settings.PartitionCount; index++)
+            {
+                await this.GetModifiedQueue(index).DeleteIfExistsAsync();
+            }
         }
 
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
-        public async Task StartAsync_CreatesModifiedQueuesOnlyDuringMigration(bool migrating)
+        public async Task StartAsync_LeavesModifiedQueuesToCoordinator(bool migrating)
         {
-            // 1. The coordinator may already have queued work before the worker starts.
-            this.settings.PartitionCount = 4;
-            if (migrating)
-            {
-                QueueClient first = this.GetModifiedQueue(0);
-                await first.CreateAsync();
-                await first.SendMessageAsync("existing");
-            }
+            // 1. Leave one queue missing so we can detect any attempt to create it.
+            this.settings.PartitionCount = 2;
+            QueueClient first = this.GetModifiedQueue(0);
+            await first.CreateAsync();
+            await first.SendMessageAsync("existing");
 
-            // 2. Only a migration worker should create the missing queues.
+            // 2. Starting a worker should leave both queues alone.
             using AzureStorageOrchestrationService service = migrating
                 ? new AzureStorageOrchestrationService(this.settings, this.migrationId)
                 : new AzureStorageOrchestrationService(this.settings);
             await service.StartAsync();
             try
             {
-                for (int index = 0; index < this.settings.PartitionCount; index++)
-                {
-                    Assert.AreEqual(migrating, (await this.GetModifiedQueue(index).ExistsAsync()).Value);
-                }
-
-                if (migrating)
-                {
-                    Assert.AreEqual("existing", (await this.GetModifiedQueue(0).PeekMessageAsync()).Value.Body.ToString());
-                }
+                Assert.AreEqual("existing", (await first.PeekMessageAsync()).Value.Body.ToString());
+                Assert.IsFalse((await this.GetModifiedQueue(1).ExistsAsync()).Value);
             }
             finally
             {
@@ -96,19 +94,35 @@ namespace DurableTask.AzureStorage.Tests
             string[] instanceIds = { "order-雪", "order-1", "order-0", "order-3" };
             this.settings.PartitionCount = instanceIds.Length;
             this.settings.QueueClientMessageEncoding = encoding;
+            using AzureStorageOrchestrationService service = new(this.settings);
             MigratingAzureStorageClient client = new(this.settings, this.migrationId);
             try
             {
-                ModifiedInstancesQueue queues = new(client);
-                await queues.CreateIfNotExistsAsync();
+                // The coordinator creates the queues before it enables migration.
                 for (int index = 0; index < instanceIds.Length; index++)
                 {
+                    await this.GetModifiedQueue(index).CreateAsync();
+                }
+
+                ModifiedInstancesQueue queues = new(client);
+                for (int index = 0; index < instanceIds.Length; index++)
+                {
+                    await service.SendTaskOrchestrationMessageAsync(new TaskMessage
+                    {
+                        OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceIds[index] },
+                        Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+                    });
                     await queues.AddInstanceAsync(instanceIds[index], long.MaxValue - index);
                 }
 
-                // 2. Check the fields the coordinator reads from each queue.
+                // 2. Each control message and its notification must reach the same partition.
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                ControlQueue[] controls = service.AllControlQueues.OrderBy(queue => queue.Name).ToArray();
                 for (int index = 0; index < instanceIds.Length; index++)
                 {
+                    MessageData control = (await controls[index].GetMessagesAsync(timeout.Token)).Single();
+                    Assert.AreEqual(instanceIds[index], control.TaskMessage.OrchestrationInstance.InstanceId);
+
                     PeekedMessage[] messages = (await this.GetModifiedQueue(index).PeekMessagesAsync(2)).Value;
                     Assert.AreEqual(1, messages.Length);
                     JObject body = JObject.Parse(messages[0].Body.ToString());
