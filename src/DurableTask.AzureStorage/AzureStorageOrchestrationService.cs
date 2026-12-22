@@ -61,6 +61,7 @@ namespace DurableTask.AzureStorage
         readonly AzureStorageOrchestrationServiceStats stats;
         readonly ConcurrentDictionary<string, ControlQueue> allControlQueues;
         readonly WorkItemQueue workItemQueue;
+        readonly ModifiedInstancesQueue modifiedInstancesQueue;
         readonly ConcurrentDictionary<string, ActivitySession> activeActivitySessions;
         readonly MessageManager messageManager;
 
@@ -138,6 +139,7 @@ namespace DurableTask.AzureStorage
             this.azureStorageClient = AzureStorageClient.Create(settings, migrationId);
             if (this.MigrationClient is MigratingAzureStorageClient migrationClient)
             {
+                this.modifiedInstancesQueue = new ModifiedInstancesQueue(migrationClient);
                 this.migrationEndingSource = new CancellationTokenSource();
                 migrationClient.MigrationEnding += this.EnterMigrationEnding;
             }
@@ -230,6 +232,11 @@ namespace DurableTask.AzureStorage
         internal static string GetControlQueueName(string taskHub, int partitionIndex)
         {
             return GetQueueName(taskHub, $"control-{partitionIndex:00}");
+        }
+
+        internal static string GetModifiedInstancesQueueName(string taskHub, int partitionIndex)
+        {
+            return GetQueueName(taskHub, $"modified-{partitionIndex:00}");
         }
 
         internal static string GetWorkItemQueueName(string taskHub)
@@ -493,6 +500,10 @@ namespace DurableTask.AzureStorage
             if (!this.IsMigrationEnding)
             {
                 await this.CreateIfNotExistsAsync();
+                if (this.modifiedInstancesQueue != null)
+                {
+                    await this.modifiedInstancesQueue.CreateIfNotExistsAsync();
+                }
             }
 
             await this.trackingStore.StartAsync();
