@@ -1586,7 +1586,7 @@ namespace DurableTask.AzureStorage
                 this.settings.MaxStorageOperationConcurrency,
                 message => controlQueue.RenewMessageAsync(message, session));
 
-            workItem.LockedUntilUtc = DateTime.UtcNow.Add(this.settings.ControlQueueVisibilityTimeout);
+            workItem.LockedUntilUtc = DateTime.UtcNow.Add(controlQueue.MessageVisibilityTimeout);
         }
 
         /// <inheritdoc />
