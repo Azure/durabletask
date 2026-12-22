@@ -19,7 +19,7 @@ namespace DurableTask.AzureStorage.Messaging
     using DurableTask.AzureStorage.Storage;
 
     /// <summary>
-    /// Tells the migration coordinator which instances to read again, using one queue per control partition.
+    /// Tells the migration coordinator which instances have been modified since migration start, using one queue per control partition.
     /// </summary>
     class ModifiedInstancesQueue
     {
