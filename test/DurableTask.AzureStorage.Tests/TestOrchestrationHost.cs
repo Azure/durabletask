@@ -13,6 +13,7 @@
 
 namespace DurableTask.AzureStorage.Tests
 {
+    using DurableTask.AzureStorage.Storage;
     using DurableTask.Core;
     using DurableTask.Core.Middleware;
     using DurableTask.Core.Settings;
@@ -70,6 +71,14 @@ namespace DurableTask.AzureStorage.Tests
                     await setup.CreateAsync();
                 }
                 await TestHelpers.CreateMigrationControlAsync(this.settings, this.MigrationId);
+
+                // The migration coordinator creates these queues before workers start.
+                AzureStorageClient storage = new(this.settings);
+                for (int index = 0; index < this.settings.PartitionCount; index++)
+                {
+                    string name = AzureStorageOrchestrationService.GetModifiedInstancesQueueName(this.TaskHub, index);
+                    await storage.GetQueueReference(name).CreateIfNotExistsAsync();
+                }
             }
             else
             {

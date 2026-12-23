@@ -13,15 +13,12 @@
 #nullable enable
 namespace DurableTask.AzureStorage.Messaging
 {
-    using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
     using DurableTask.AzureStorage.Storage;
 
     /// <summary>
-    /// Encapsulates the Azure Storage queues used to record instances whose data has been modified after a
-    /// migration away from the Azure Storage backend has started. Each message carries the instance ID and the
-    /// sequence number that the source write is expected to produce.
+    /// Tells the migration coordinator which instances have been modified since migration start, using one queue per control partition.
     /// </summary>
     class ModifiedInstancesQueue
     {
@@ -33,21 +30,14 @@ namespace DurableTask.AzureStorage.Messaging
             for (int partitionIndex = 0; partitionIndex < this.queues.Length; partitionIndex++)
             {
                 string queueName = AzureStorageOrchestrationService.GetModifiedInstancesQueueName(
-                    azureStorageClient.Settings.TaskHubName, partitionIndex);
+                    azureStorageClient.Settings.TaskHubName,
+                    partitionIndex);
                 this.queues[partitionIndex] = azureStorageClient.GetQueueReference(queueName);
             }
         }
 
         /// <summary>
-        /// Creates the modified-instances queues if they do not already exist.
-        /// </summary>
-        public Task CreateIfNotExistsAsync(CancellationToken cancellationToken = default)
-        {
-            return Task.WhenAll(this.queues.Select(queue => queue.CreateIfNotExistsAsync(cancellationToken)));
-        }
-
-        /// <summary>
-        /// Adds the specified instance ID and sequence number to the modified-instances queue.
+        /// The coordinator uses the sequence number to check whether the source write has committed.
         /// </summary>
         public Task AddInstanceAsync(
             string instanceId,
@@ -60,9 +50,11 @@ namespace DurableTask.AzureStorage.Messaging
                 SequenceNumber = sequenceNumber,
             });
 
-            // Use the same partition as the instance's control queue.
-            uint partitionIndex = Fnv1aHashHelper.ComputeHash(instanceId) % (uint)this.queues.Length;
-            return this.queues[partitionIndex].AddMessageAsync(message, visibilityDelay: null, cancellationToken: cancellationToken);
+            int partitionIndex = AzureStorageOrchestrationService.GetQueuePartitionIndex(instanceId, this.queues.Length);
+            return this.queues[partitionIndex].AddMessageAsync(
+                message,
+                visibilityDelay: null,
+                cancellationToken: cancellationToken);
         }
     }
 

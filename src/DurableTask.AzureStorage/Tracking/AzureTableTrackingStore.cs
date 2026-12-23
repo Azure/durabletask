@@ -82,13 +82,15 @@ namespace DurableTask.AzureStorage.Tracking
         public AzureTableTrackingStore(
             AzureStorageClient azureStorageClient,
             MessageManager messageManager,
-            ModifiedInstancesQueue modifiedInstancesQueue,
             Guid? migrationId = null)
         {
             this.azureStorageClient = azureStorageClient;
             this.messageManager = messageManager;
-            this.modifiedInstancesQueue = modifiedInstancesQueue;
             this.migrationId = migrationId;
+            if (migrationId.HasValue)
+            {
+                this.modifiedInstancesQueue = new ModifiedInstancesQueue(azureStorageClient);
+            }
             this.settings = this.azureStorageClient.Settings;
             this.stats = this.azureStorageClient.Stats;
             this.taskHubName = settings.TaskHubName;

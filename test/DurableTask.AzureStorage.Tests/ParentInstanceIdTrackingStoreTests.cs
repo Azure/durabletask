@@ -55,8 +55,7 @@ namespace DurableTask.AzureStorage.Tests
 
             this.azureStorageClient = new AzureStorageClient(this.settings);
             var messageManager = new MessageManager(this.settings, this.azureStorageClient, $"{this.taskHubName}-largemessages".ToLowerInvariant());
-            var modifiedInstancesQueue = new ModifiedInstancesQueue(this.azureStorageClient);
-            this.trackingStore = new AzureTableTrackingStore(this.azureStorageClient, messageManager, modifiedInstancesQueue);
+            this.trackingStore = new AzureTableTrackingStore(this.azureStorageClient, messageManager);
             await this.trackingStore.CreateAsync();
         }
 

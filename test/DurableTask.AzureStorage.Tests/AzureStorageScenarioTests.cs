@@ -1773,7 +1773,7 @@ namespace DurableTask.AzureStorage.Tests
 
             public RewindStatusTrackingStore(AzureStorageClient client, MessageManager messages,
                 Func<string, Azure.ETag, CancellationToken, Task> beforeStatusUpdate)
-                : base(client, messages, new Messaging.ModifiedInstancesQueue(client))
+                : base(client, messages)
             {
                 this.beforeStatusUpdate = beforeStatusUpdate;
             }

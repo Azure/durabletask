@@ -18,12 +18,15 @@ namespace DurableTask.AzureStorage.Tests
     using System.Threading;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
+    using Azure.Storage.Queues;
     using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
+    using DurableTask.AzureStorage.Storage;
     using DurableTask.Core;
     using DurableTask.Core.Entities;
     using DurableTask.Core.History;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
+    using Newtonsoft.Json.Linq;
 
     [TestClass]
     public class MigrationServiceTests
@@ -48,6 +51,109 @@ namespace DurableTask.AzureStorage.Tests
             StorageAccountClientProvider provider = this.settings.StorageAccountClientProvider!;
             TableClient control = provider.Table.CreateClient(provider.Table.CreateOptions()).GetTableClient(this.settings.TaskHubName + "MigrationCtrl");
             await control.DeleteAsync();
+
+            for (int index = 0; index < this.settings.PartitionCount; index++)
+            {
+                await this.GetModifiedQueue(index).DeleteIfExistsAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task StartAsync_LeavesModifiedQueuesToCoordinator(bool migrating)
+        {
+            // 1. Leave one queue missing so we can detect any attempt to create it.
+            this.settings.PartitionCount = 2;
+            QueueClient first = this.GetModifiedQueue(0);
+            await first.CreateAsync();
+            await first.SendMessageAsync("existing");
+
+            // 2. Starting a worker should leave both queues alone.
+            using AzureStorageOrchestrationService service = migrating
+                ? new AzureStorageOrchestrationService(this.settings, this.migrationId)
+                : new AzureStorageOrchestrationService(this.settings);
+            await service.StartAsync();
+            try
+            {
+                Assert.AreEqual("existing", (await first.PeekMessageAsync()).Value.Body.ToString());
+                Assert.IsFalse((await this.GetModifiedQueue(1).ExistsAsync()).Value);
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(QueueClientMessageEncoding.UTF8)]
+        [DataRow(QueueClientMessageEncoding.Base64)]
+        public async Task ModifiedQueues_RouteNotificationsToTheControlPartition(QueueClientMessageEncoding encoding)
+        {
+            // 1. These IDs hash to control partitions 0 through 3, in order.
+            string[] instanceIds = { "order-雪", "order-1", "order-0", "order-3" };
+            this.settings.PartitionCount = instanceIds.Length;
+            this.settings.QueueClientMessageEncoding = encoding;
+            using AzureStorageOrchestrationService service = new(this.settings);
+            MigratingAzureStorageClient client = new(this.settings, this.migrationId);
+            try
+            {
+                // The coordinator creates the queues before it enables migration.
+                for (int index = 0; index < instanceIds.Length; index++)
+                {
+                    await this.GetModifiedQueue(index).CreateAsync();
+                }
+
+                ModifiedInstancesQueue queues = new(client);
+                for (int index = 0; index < instanceIds.Length; index++)
+                {
+                    await service.SendTaskOrchestrationMessageAsync(new TaskMessage
+                    {
+                        OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceIds[index] },
+                        Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+                    });
+                    await queues.AddInstanceAsync(instanceIds[index], long.MaxValue - index);
+                }
+
+                // 2. Each control message and its notification must reach the same partition.
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                ControlQueue[] controls = service.AllControlQueues.OrderBy(queue => queue.Name).ToArray();
+                for (int index = 0; index < instanceIds.Length; index++)
+                {
+                    MessageData control = (await controls[index].GetMessagesAsync(timeout.Token)).Single();
+                    Assert.AreEqual(instanceIds[index], control.TaskMessage.OrchestrationInstance.InstanceId);
+
+                    PeekedMessage[] messages = (await this.GetModifiedQueue(index).PeekMessagesAsync(2)).Value;
+                    Assert.AreEqual(1, messages.Length);
+                    JObject body = JObject.Parse(messages[0].Body.ToString());
+                    Assert.AreEqual(instanceIds[index], (string?)body["InstanceId"]);
+                    Assert.AreEqual(long.MaxValue - index, (long?)body["SequenceNumber"]);
+                }
+
+                // 3. A cached queue must stop accepting writes when drain begins.
+                await TestHelpers.BeginMigrationDrainAsync(this.settings, this.migrationId);
+                await client.InitializeMigrationAsync(refresh: true);
+                await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(
+                    () => queues.AddInstanceAsync(instanceIds[0], 1));
+            }
+            finally
+            {
+                await client.StopMigrationTokenRefreshAsync();
+            }
+        }
+
+        QueueClient GetModifiedQueue(int index)
+        {
+            QueueClientOptions options = new()
+            {
+                MessageEncoding = this.settings.QueueClientMessageEncoding == QueueClientMessageEncoding.Base64
+                    ? QueueMessageEncoding.Base64
+                    : QueueMessageEncoding.None,
+            };
+            return new QueueClient(
+                TestHelpers.GetTestStorageAccountConnectionString(),
+                $"{this.settings.TaskHubName.ToLowerInvariant()}-modified-{index:00}",
+                options);
         }
 
         [DataTestMethod]
@@ -153,6 +259,7 @@ namespace DurableTask.AzureStorage.Tests
             try
             {
                 Assert.IsTrue(service.IsMigrationEnding);
+                Assert.IsFalse((await this.GetModifiedQueue(0).ExistsAsync()).Value);
 
                 // 3. New receives must make the dispatchers back off.
                 if (separateEntityQueue)

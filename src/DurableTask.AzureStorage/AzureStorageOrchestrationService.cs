@@ -61,7 +61,6 @@ namespace DurableTask.AzureStorage
         readonly AzureStorageOrchestrationServiceStats stats;
         readonly ConcurrentDictionary<string, ControlQueue> allControlQueues;
         readonly WorkItemQueue workItemQueue;
-        readonly ModifiedInstancesQueue modifiedInstancesQueue;
         readonly ConcurrentDictionary<string, ActivitySession> activeActivitySessions;
         readonly MessageManager messageManager;
 
@@ -159,14 +158,11 @@ namespace DurableTask.AzureStorage
             var workItemQueueName = GetWorkItemQueueName(this.settings.TaskHubName);
             this.workItemQueue = new WorkItemQueue(this.azureStorageClient, workItemQueueName, this.messageManager);
 
-            this.modifiedInstancesQueue = new ModifiedInstancesQueue(this.azureStorageClient);
-
             if (customInstanceStore == null)
             {
                 this.trackingStore = new AzureTableTrackingStore(
                     this.azureStorageClient,
                     this.messageManager,
-                    this.modifiedInstancesQueue,
                     migrationId);
             }
             else
@@ -233,6 +229,11 @@ namespace DurableTask.AzureStorage
         internal WorkItemQueue WorkItemQueue => this.workItemQueue;
 
         internal ITrackingStore TrackingStore => this.trackingStore;
+
+        internal static int GetQueuePartitionIndex(string instanceId, int partitionCount)
+        {
+            return (int)(Fnv1aHashHelper.ComputeHash(instanceId) % (uint)partitionCount);
+        }
 
         internal static string GetControlQueueName(string taskHub, int partitionIndex)
         {
@@ -505,10 +506,6 @@ namespace DurableTask.AzureStorage
             if (!this.IsMigrationEnding)
             {
                 await this.CreateIfNotExistsAsync();
-                if (this.MigrationClient != null)
-                {
-                    await this.modifiedInstancesQueue.CreateIfNotExistsAsync();
-                }
             }
 
             await this.trackingStore.StartAsync();
@@ -2316,8 +2313,8 @@ namespace DurableTask.AzureStorage
         //       be supported: https://github.com/Azure/azure-functions-durable-extension/issues/1
         async Task<ControlQueue?> GetControlQueueAsync(string instanceId)
         {
-            uint partitionIndex = Fnv1aHashHelper.ComputeHash(instanceId) % (uint)this.settings.PartitionCount;
-            string queueName = GetControlQueueName(this.settings.TaskHubName, (int)partitionIndex);
+            int partitionIndex = GetQueuePartitionIndex(instanceId, this.settings.PartitionCount);
+            string queueName = GetControlQueueName(this.settings.TaskHubName, partitionIndex);
 
             ControlQueue cachedQueue;
             if (!this.allControlQueues.TryGetValue(queueName, out cachedQueue))
