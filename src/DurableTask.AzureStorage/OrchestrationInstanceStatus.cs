@@ -38,7 +38,8 @@ namespace DurableTask.AzureStorage
         public string Tags { get; set; }
 
         /// <summary>
-        /// The first write in each migration starts at 1, even if the instance ID was used before.
+        /// The first write in each migration starts at 1, even if the instance ID was used before
+        /// (either before migration started, or in a prior migration).
         /// </summary>
         public long? SequenceNumber { get; set; }
 
