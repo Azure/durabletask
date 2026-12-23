@@ -151,10 +151,7 @@ namespace DurableTask.AzureStorage.Tracking
         /// <inheritdoc />
         public override async Task<OrchestrationHistory> GetHistoryEventsAsync(string instanceId, string expectedExecutionId, CancellationToken cancellationToken = default)
         {
-            TableQueryResults<TableEntity> results = await this.ReadHistoryAsync(instanceId, expectedExecutionId, cancellationToken);
-
-            // The sentinel row should always be the last row
-            TableEntity sentinel = results.Entities.LastOrDefault(e => e.RowKey == SentinelRowKey);
+            var (results, sentinel) = await this.ReadHistoryAsync(instanceId, expectedExecutionId, cancellationToken);
 
             IList<HistoryEvent> historyEvents;
             string executionId;
@@ -181,7 +178,7 @@ namespace DurableTask.AzureStorage.Tracking
                     }
 
                     // The sentinel row does not contain any history events, so ignore and continue
-                    if (entity == sentinel)
+                    if (entity.RowKey == SentinelRowKey)
                     {
                         continue;
                     }
@@ -230,7 +227,7 @@ namespace DurableTask.AzureStorage.Tracking
             return new OrchestrationHistory(historyEvents, checkpointCompletionTime, eTagValue, trackingStoreContext);
         }
 
-        async Task<TableQueryResults<TableEntity>> ReadHistoryAsync(
+        async Task<(TableQueryResults<TableEntity> Results, TableEntity Sentinel)> ReadHistoryAsync(
             string instanceId,
             string expectedExecutionId,
             CancellationToken cancellationToken)
@@ -244,39 +241,40 @@ namespace DurableTask.AzureStorage.Tracking
 
             if (string.IsNullOrEmpty(firstPage.ContinuationToken))
             {
-                return new TableQueryResults<TableEntity>(firstPage.Values, stopwatch.Elapsed, 1);
+                var results = new TableQueryResults<TableEntity>(firstPage.Values, stopwatch.Elapsed, 1);
+                return (results, firstPage.Values.LastOrDefault(e => e.RowKey == SentinelRowKey));
             }
 
             // A writer can change the first page before we reach the sentinel.
-            // Start over with the sentinel's ETag and skip rows from older executions.
+            // Read the sentinel first, then start over with the current execution.
             TableQueryResults<TableEntity> sentinelResult = await this.GetHistorySentinelAsync(instanceId, cancellationToken);
-            TableEntity before = sentinelResult.Entities.SingleOrDefault();
+            TableEntity sentinel = sentinelResult.Entities.SingleOrDefault();
             int requestCount = 1 + sentinelResult.RequestCount;
-            const int MaxAttempts = 3;
-            for (int attempt = 0; attempt < MaxAttempts; attempt++)
+
+            while (true)
             {
-                string executionId = expectedExecutionId ?? before?.GetString("ExecutionId");
+                cancellationToken.ThrowIfCancellationRequested();
+                string executionId = sentinel?.GetString("ExecutionId");
+                if (expectedExecutionId != null && expectedExecutionId != executionId)
+                {
+                    return (new TableQueryResults<TableEntity>(Array.Empty<TableEntity>(), stopwatch.Elapsed, requestCount), sentinel);
+                }
+
                 TableQueryResults<TableEntity> results = await this
                     .GetHistoryEntitiesResponseInfoAsync(instanceId, executionId, null, cancellationToken)
                     .GetResultsAsync(cancellationToken: cancellationToken);
                 requestCount += results.RequestCount;
 
-                TableEntity after = results.Entities.LastOrDefault(e => e.RowKey == SentinelRowKey);
-                if (before?.ETag == after?.ETag)
+                TableEntity latest = results.Entities.LastOrDefault(e => e.RowKey == SentinelRowKey);
+                if (executionId == latest?.GetString("ExecutionId"))
                 {
-                    return new TableQueryResults<TableEntity>(results.Entities, stopwatch.Elapsed, requestCount);
+                    // Keep the earlier ETag so storage rejects a stale write.
+                    return (new TableQueryResults<TableEntity>(results.Entities, stopwatch.Elapsed, requestCount), sentinel);
                 }
 
-                // The last page gives us the starting ETag for the next read.
-                before = after;
+                // ContinueAsNew replaced the execution. Read its history from the start.
+                sentinel = latest;
             }
-
-            // Let the worker retry later if the history keeps changing.
-            throw new DurableTaskStorageException(new RequestFailedException(
-                412,
-                "The history changed while reading its pages.",
-                "UpdateConditionNotSatisfied",
-                null));
         }
 
         TableQueryResponse<TableEntity> GetHistoryEntitiesResponseInfoAsync(string instanceId, string expectedExecutionId, IList<string> projectionColumns, CancellationToken cancellationToken)
@@ -1535,7 +1533,7 @@ namespace DurableTask.AzureStorage.Tracking
             string filter = $"{AzureTableQueryFilter.PartitionKeyEquals(instanceId)} and {AzureTableQueryFilter.ColumnEquals(nameof(ITableEntity.RowKey), SentinelRowKey)}";
             return this.HistoryTable.ExecuteQueryAsync<TableEntity>(
                 filter,
-                select: new[] { nameof(OrchestrationInstance.ExecutionId) },
+                select: new[] { nameof(OrchestrationInstance.ExecutionId), CheckpointCompletedTimestampProperty },
                 cancellationToken: cancellationToken)
                 .GetResultsAsync(cancellationToken: cancellationToken);
         }
