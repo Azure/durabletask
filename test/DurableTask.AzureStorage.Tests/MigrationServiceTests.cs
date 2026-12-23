@@ -576,30 +576,14 @@ namespace DurableTask.AzureStorage.Tests
             try
             {
                 using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
-                TaskHubClient client = new(service);
-                OrchestrationInstance target = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
-                TableClient instances = this.GetInstanceTable();
-                TableEntity pending = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
-                TaskOrchestrationWorkItem item = await LockStartAsync(service, timeout.Token);
-                item.OrchestrationRuntimeState.AddEvent(new ExecutionCompletedEvent(-1, "done", OrchestrationStatus.Completed));
-                await CommitAsync(service, item);
-
-                // 2. Simulate a crash after saving history but before updating the instance.
-                if (missingInstance)
-                {
-                    await instances.DeleteEntityAsync("target", "");
-                }
-                else
-                {
-                    await instances.UpsertEntityAsync(pending, TableUpdateMode.Replace);
-                }
-
+                OrchestrationInstance target = await this.SaveCompletedHistoryAsync(service, missingInstance, timeout.Token);
                 if (migrating)
                 {
                     await queue.ClearMessagesAsync();
                 }
 
-                // 3. A late event repairs the row in both modes. Only ordinary workers replay it.
+                // 2. A late event repairs the row in both modes. Only ordinary workers replay it.
+                TaskHubClient client = new(service);
                 await client.RaiseEventAsync(target, "late", "input");
                 TaskOrchestrationWorkItem replay = await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.MaxValue, timeout.Token);
                 if (replay != null)
@@ -607,7 +591,7 @@ namespace DurableTask.AzureStorage.Tests
                     await service.ReleaseTaskOrchestrationWorkItemAsync(replay);
                 }
 
-                TableEntity repaired = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+                TableEntity repaired = (await this.GetInstanceTable().GetEntityAsync<TableEntity>("target", "")).Value;
                 Assert.AreEqual(target.ExecutionId, repaired.GetString("ExecutionId"));
                 Assert.AreEqual(nameof(OrchestrationStatus.Completed), repaired.GetString("RuntimeStatus"));
                 Assert.AreEqual(!migrating, replay != null, "Migration must skip terminal replay even when enabled.");
@@ -616,6 +600,79 @@ namespace DurableTask.AzureStorage.Tests
                     Assert.AreEqual(2L, repaired.GetInt64("SequenceNumber"));
                     await AssertNotificationAsync(queue, "target", 2);
                 }
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task TerminalRecovery_StartsAtOneWhenHistoryPredatesMigration(
+            bool hasPriorMigration,
+            bool missingInstance)
+        {
+            // 1. Save completed history before this migration starts.
+            this.settings.MaxQueuePollingInterval = TimeSpan.FromMilliseconds(100);
+            QueueClient queue = this.GetModifiedQueue(0);
+            await queue.CreateAsync();
+            Guid? previousId = hasPriorMigration ? Guid.NewGuid() : null;
+            if (previousId.HasValue)
+            {
+                await TestHelpers.CreateMigrationControlAsync(this.settings, previousId.Value);
+            }
+
+            OrchestrationInstance target;
+            using (AzureStorageOrchestrationService previous = previousId.HasValue
+                ? new(this.settings, previousId.Value)
+                : new(this.settings))
+            {
+                await previous.StartAsync();
+                try
+                {
+                    using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                    target = await this.SaveCompletedHistoryAsync(previous, missingInstance, timeout.Token);
+                }
+                finally
+                {
+                    await previous.StopAsync();
+                }
+            }
+
+            // 2. The old history has no sequence or belongs to a different migration.
+            TableClient history = this.GetHistoryTable();
+            TableEntity[] before = await history.QueryAsync<TableEntity>(row => row.PartitionKey == target.InstanceId).ToArrayAsync();
+            TableEntity sentinel = before.Single(row => row.RowKey == "sentinel");
+            Assert.AreEqual(previousId, sentinel.GetGuid("MigrationId"));
+            Assert.AreEqual(hasPriorMigration ? 2L : (long?)null, sentinel.GetInt64("SequenceNumber"));
+            await queue.ClearMessagesAsync();
+
+            // 3. A late event lets the new worker repair the stale or missing instance.
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            await service.StartAsync();
+            try
+            {
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                TaskHubClient client = new(service);
+                await client.RaiseEventAsync(target, "late", "input");
+                Assert.IsNull(await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.MaxValue, timeout.Token));
+
+                // 4. Only the instance and its notification get the new sequence.
+                TableEntity repaired = (await this.GetInstanceTable().GetEntityAsync<TableEntity>(target.InstanceId, "")).Value;
+                Assert.AreEqual(target.ExecutionId, repaired.GetString("ExecutionId"));
+                Assert.AreEqual(nameof(OrchestrationStatus.Completed), repaired.GetString("RuntimeStatus"));
+                Assert.AreEqual(this.migrationId, repaired.GetGuid("MigrationId"));
+                Assert.AreEqual(1L, repaired.GetInt64("SequenceNumber"));
+                await AssertNotificationAsync(queue, target.InstanceId, 1);
+
+                TableEntity[] after = await history.QueryAsync<TableEntity>(row => row.PartitionKey == target.InstanceId).ToArrayAsync();
+                CollectionAssert.AreEquivalent(
+                    before.Select(row => (row.RowKey, row.ETag)).ToArray(),
+                    after.Select(row => (row.RowKey, row.ETag)).ToArray());
             }
             finally
             {
@@ -651,6 +708,32 @@ namespace DurableTask.AzureStorage.Tests
             {
                 await service.StopAsync();
             }
+        }
+
+        async Task<OrchestrationInstance> SaveCompletedHistoryAsync(
+            AzureStorageOrchestrationService service,
+            bool missingInstance,
+            CancellationToken cancellationToken)
+        {
+            TaskHubClient client = new(service);
+            OrchestrationInstance target = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+            TableClient instances = this.GetInstanceTable();
+            TableEntity pending = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+            TaskOrchestrationWorkItem item = await LockStartAsync(service, cancellationToken);
+            item.OrchestrationRuntimeState.AddEvent(new ExecutionCompletedEvent(-1, "done", OrchestrationStatus.Completed));
+            await CommitAsync(service, item);
+
+            // Simulate a crash after saving history but before updating the instance.
+            if (missingInstance)
+            {
+                await instances.DeleteEntityAsync("target", "");
+            }
+            else
+            {
+                await instances.UpsertEntityAsync(pending, TableUpdateMode.Replace);
+            }
+
+            return target;
         }
 
         async Task SeedPriorMigrationAsync(bool includeHistory)
