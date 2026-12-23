@@ -227,9 +227,19 @@ namespace DurableTask.AzureStorage
 
         internal ITrackingStore TrackingStore => this.trackingStore;
 
+        internal static int GetQueuePartitionIndex(string instanceId, int partitionCount)
+        {
+            return (int)(Fnv1aHashHelper.ComputeHash(instanceId) % (uint)partitionCount);
+        }
+
         internal static string GetControlQueueName(string taskHub, int partitionIndex)
         {
             return GetQueueName(taskHub, $"control-{partitionIndex:00}");
+        }
+
+        internal static string GetModifiedInstancesQueueName(string taskHub, int partitionIndex)
+        {
+            return GetQueueName(taskHub, $"modified-{partitionIndex:00}");
         }
 
         internal static string GetWorkItemQueueName(string taskHub)
@@ -2307,8 +2317,8 @@ namespace DurableTask.AzureStorage
         //       be supported: https://github.com/Azure/azure-functions-durable-extension/issues/1
         async Task<ControlQueue?> GetControlQueueAsync(string instanceId)
         {
-            uint partitionIndex = Fnv1aHashHelper.ComputeHash(instanceId) % (uint)this.settings.PartitionCount;
-            string queueName = GetControlQueueName(this.settings.TaskHubName, (int)partitionIndex);
+            int partitionIndex = GetQueuePartitionIndex(instanceId, this.settings.PartitionCount);
+            string queueName = GetControlQueueName(this.settings.TaskHubName, partitionIndex);
 
             ControlQueue cachedQueue;
             if (!this.allControlQueues.TryGetValue(queueName, out cachedQueue))
