@@ -377,7 +377,12 @@ namespace DurableTask.AzureStorage.Tests
 
             AsyncPageable<OrchestrationState> ITrackingStore.GetStateAsync(OrchestrationInstanceStatusQueryCondition condition, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-            Task<bool> ITrackingStore.SetNewExecutionAsync(ExecutionStartedEvent executionStartedEvent, ETag? eTag, string inputPayloadOverride, CancellationToken cancellationToken) => throw new NotSupportedException();
+            Task<bool> ITrackingStore.SetNewExecutionAsync(
+                ExecutionStartedEvent executionStartedEvent,
+                ETag? eTag,
+                string inputPayloadOverride,
+                long sequenceNumber,
+                CancellationToken cancellationToken) => throw new NotSupportedException();
 
             Task ITrackingStore.UpdateStatusForRewindAsync(string instanceId, ETag eTag, CancellationToken cancellationToken) => throw new NotSupportedException();
 

@@ -1614,7 +1614,12 @@ namespace DurableTask.AzureStorage.Tests
                         Name = "NewExecution", Version = string.Empty,
                         OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceId, ExecutionId = "new-execution" },
                     };
-                    Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(started, eTag, inputPayloadOverride: null, cancellationToken: token));
+                    Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(
+                        started,
+                        eTag,
+                        inputPayloadOverride: null,
+                        sequenceNumber: 0,
+                        cancellationToken: token));
                     InstanceStatus pending = await service.TrackingStore.FetchInstanceStatusAsync(instanceId, token);
                     var runtime = new OrchestrationRuntimeState();
                     runtime.AddEvent(new OrchestratorStartedEvent(-1));
@@ -3817,7 +3822,8 @@ namespace DurableTask.AzureStorage.Tests
                 Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(
                     newExecutionStartedEvent,
                     oldInstanceStatus.ETag,
-                    inputPayloadOverride: null));
+                    inputPayloadOverride: null,
+                    sequenceNumber: 0));
 
                 InstanceStatus pendingInstance = await service.TrackingStore.FetchInstanceStatusAsync(instanceId);
                 Assert.IsNotNull(pendingInstance);
@@ -5011,7 +5017,7 @@ namespace DurableTask.AzureStorage.Tests
                 };
 
                 // Create only the pending instance row, without committing any history or enqueueing its start message.
-                Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(executionStartedEvent, null, null));
+                Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(executionStartedEvent, null, null, sequenceNumber: 0));
                 InstanceStatus status = await service.TrackingStore.FetchInstanceStatusAsync(instanceId);
                 Assert.AreEqual(OrchestrationStatus.Pending, status.State.OrchestrationStatus);
                 Assert.AreEqual(

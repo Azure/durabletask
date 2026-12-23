@@ -142,6 +142,104 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [TestMethod]
+        public async Task CreateDuringMigration_NotifiesOnceWhenDuplicateIsSkipped()
+        {
+            // 1. Create an instance and skip a second start while it is pending.
+            QueueClient queue = this.GetModifiedQueue(0);
+            await queue.CreateAsync();
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            TaskHubClient client = new(service);
+            OrchestrationInstance created = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+            await client.CreateOrchestrationInstanceAsync(
+                "Example",
+                "",
+                created.InstanceId,
+                input: null,
+                tags: null,
+                dedupeStatuses: new[] { OrchestrationStatus.Pending });
+
+            // 2. The row and the only notification describe the first start.
+            TableEntity row = (await this.GetInstanceTable().GetEntityAsync<TableEntity>(created.InstanceId, "")).Value;
+            Assert.AreEqual(created.ExecutionId, row.GetString("ExecutionId"));
+            Assert.AreEqual(nameof(OrchestrationStatus.Pending), row.GetString("RuntimeStatus"));
+            Assert.AreEqual(this.migrationId, row.GetGuid("MigrationId"));
+            Assert.AreEqual(1L, row.GetInt64("SequenceNumber"));
+            await AssertNotificationAsync(queue, created.InstanceId, 1);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, 42L)]
+        [DataRow(false, 1L)]
+        public async Task RecreateDuringMigration_UsesOnlyTheCurrentSequence(bool sameMigration, long expectedSequence)
+        {
+            // 1. The last execution finished at sequence 41.
+            QueueClient queue = this.GetModifiedQueue(0);
+            await queue.CreateAsync();
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            await service.CreateIfNotExistsAsync();
+            TableClient instances = this.GetInstanceTable();
+            await instances.AddEntityAsync(new TableEntity("target", "")
+            {
+                ["ExecutionId"] = "old",
+                ["Name"] = "Example",
+                ["RuntimeStatus"] = nameof(OrchestrationStatus.Completed),
+                ["CreatedTime"] = DateTime.UtcNow,
+                ["LastUpdatedTime"] = DateTime.UtcNow,
+                ["MigrationId"] = sameMigration ? this.migrationId : Guid.NewGuid(),
+                ["SequenceNumber"] = 41L,
+            });
+
+            // 2. Reusing the ID only advances the sequence within the same migration.
+            TaskHubClient client = new(service);
+            OrchestrationInstance created = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+            TableEntity row = (await instances.GetEntityAsync<TableEntity>(created.InstanceId, "")).Value;
+            Assert.AreEqual(created.ExecutionId, row.GetString("ExecutionId"));
+            Assert.AreEqual(this.migrationId, row.GetGuid("MigrationId"));
+            Assert.AreEqual(expectedSequence, row.GetInt64("SequenceNumber"));
+            await AssertNotificationAsync(queue, created.InstanceId, expectedSequence);
+        }
+
+        [TestMethod]
+        public async Task CreateDuringMigration_FailedNotificationPreventsInstanceWrite()
+        {
+            // 1. Leave the notification queue missing.
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            TaskHubClient client = new(service);
+            DurableTaskStorageException error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(
+                () => client.CreateOrchestrationInstanceAsync("Example", "", "target", null));
+
+            // 2. The instance row must not be written if the notification fails.
+            Assert.AreEqual(404, error.HttpStatusCode);
+            Assert.IsFalse((await this.GetInstanceTable().GetEntityIfExistsAsync<TableEntity>("target", "")).HasValue);
+        }
+
+        [TestMethod]
+        public async Task CreateWithoutMigration_WritesNoMigrationColumns()
+        {
+            // 1. A normal client can create an instance without a notification queue.
+            using AzureStorageOrchestrationService service = new(this.settings);
+            TaskHubClient client = new(service);
+            OrchestrationInstance created = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+
+            // 2. The row contains no migration metadata.
+            TableEntity row = (await this.GetInstanceTable().GetEntityAsync<TableEntity>(created.InstanceId, "")).Value;
+            Assert.IsFalse(row.ContainsKey("MigrationId"));
+            Assert.IsFalse(row.ContainsKey("SequenceNumber"));
+            Assert.IsFalse((await this.GetModifiedQueue(0).ExistsAsync()).Value);
+        }
+
+        TableClient GetInstanceTable() => new(TestHelpers.GetTestStorageAccountConnectionString(), this.settings.InstanceTableName);
+
+        static async Task AssertNotificationAsync(QueueClient queue, string instanceId, long sequenceNumber)
+        {
+            PeekedMessage[] messages = (await queue.PeekMessagesAsync(2)).Value;
+            Assert.AreEqual(1, messages.Length);
+            JObject body = JObject.Parse(messages[0].Body.ToString());
+            Assert.AreEqual(instanceId, (string?)body["InstanceId"]);
+            Assert.AreEqual(sequenceNumber, (long?)body["SequenceNumber"]);
+        }
+
         QueueClient GetModifiedQueue(int index)
         {
             QueueClientOptions options = new()

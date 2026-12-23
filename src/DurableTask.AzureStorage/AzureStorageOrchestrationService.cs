@@ -160,7 +160,10 @@ namespace DurableTask.AzureStorage
 
             if (customInstanceStore == null)
             {
-                this.trackingStore = new AzureTableTrackingStore(this.azureStorageClient, this.messageManager);
+                this.trackingStore = new AzureTableTrackingStore(
+                    this.azureStorageClient,
+                    this.messageManager,
+                    migrationId);
             }
             else
             {
@@ -1939,10 +1942,12 @@ namespace DurableTask.AzureStorage
                 inputPayloadOverride = this.messageManager.GetBlobUrl(startMessage.CompressedBlobName);
             }
 
+            long currentSequenceNumber = existingInstance?.SequenceNumber ?? 0;
             await this.trackingStore.SetNewExecutionAsync(
                 executionStartedEvent,
                 existingInstance?.ETag,
-                inputPayloadOverride);
+                inputPayloadOverride,
+                currentSequenceNumber);
         }
 
         /// <summary>
