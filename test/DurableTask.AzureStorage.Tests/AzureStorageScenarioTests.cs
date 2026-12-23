@@ -1506,6 +1506,49 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [TestMethod]
+        public async Task RewindBetweenHistoryPagesKeepsInstancePending()
+        {
+            // 1. Put ExecutionCompleted on the first page and the sentinel on the next.
+            var policy = new HistoryReadPolicy(pageSize: 5);
+            var settings = CreateRewindRaceSettings();
+            settings.StorageAccountClientProvider = policy.CreateClientProvider();
+            using var service = new AzureStorageOrchestrationService(settings);
+            await service.StartAsync();
+            try
+            {
+                await SaveRewindRaceHistoryAsync(service, "instance", failed: true);
+
+                // 2. Rewind after the worker rereads the first page with the old ETag.
+                policy.AfterPage = page => page == 2
+                    ? service.TrackingStore.RewindHistoryAsync("instance").ToListAsync().AsTask()
+                    : Task.CompletedTask;
+                await service.SendTaskOrchestrationMessageAsync(new TaskMessage
+                {
+                    OrchestrationInstance = new OrchestrationInstance { InstanceId = "instance" },
+                    Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+                });
+
+                // 3. The worker must load the rewound history and leave the instance pending.
+                using var timeout = new CancellationTokenSource(StandardTimeout);
+                TaskOrchestrationWorkItem workItem = await service.LockNextTaskOrchestrationWorkItemAsync(
+                    StandardTimeout,
+                    timeout.Token);
+                InstanceStatus status = await service.TrackingStore.FetchInstanceStatusAsync("instance");
+                Assert.AreEqual(OrchestrationStatus.Pending, status.State.OrchestrationStatus);
+                Assert.IsNotNull(workItem);
+                Assert.AreEqual(OrchestrationStatus.Running, workItem.OrchestrationRuntimeState.OrchestrationStatus);
+                Assert.IsFalse(workItem.OrchestrationRuntimeState.Events.Any(
+                    e => e is TaskFailedEvent || e is ExecutionCompletedEvent));
+                Assert.IsInstanceOfType(workItem.NewMessages.Single().Event, typeof(EventRaisedEvent));
+            }
+            finally
+            {
+                await service.StopAsync(isForced: true);
+                await service.DeleteAsync();
+            }
+        }
+
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]
@@ -3738,6 +3781,194 @@ namespace DurableTask.AzureStorage.Tests
 
                 service?.Dispose();
             }
+        }
+
+        public enum HistoryChange
+        {
+            ContinueAsNewBetweenPages,
+            TaskCompletedBetweenPages,
+            TaskCompletedAfterRead,
+        }
+
+        [DataTestMethod]
+        [DataRow(HistoryChange.ContinueAsNewBetweenPages)]
+        [DataRow(HistoryChange.TaskCompletedBetweenPages)]
+        [DataRow(HistoryChange.TaskCompletedAfterRead)]
+        public async Task WorkerPreservesExternalEventDuringConcurrentCheckpoint(HistoryChange change)
+        {
+            // 1. Give each worker its own queue and share the history tables.
+            string hubName = "paging" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            var storage = new StorageAccountClientProvider(TestHelpers.GetTestStorageAccountConnectionString());
+            var policy = new HistoryReadPolicy(pageSize: 8);
+            using var resultWorker = new AzureStorageOrchestrationService(new AzureStorageOrchestrationServiceSettings
+            {
+                TaskHubName = hubName,
+                StorageAccountClientProvider = storage,
+                PartitionCount = 1,
+                UseAppLease = false,
+            });
+            using var eventWorker = new AzureStorageOrchestrationService(new AzureStorageOrchestrationServiceSettings
+            {
+                TaskHubName = hubName + "events",
+                StorageAccountClientProvider = storage,
+                TrackingServiceClientProvider = policy.CreateClientProvider(),
+                TrackingStoreNamePrefix = hubName,
+                PartitionCount = 1,
+                UseAppLease = false,
+                MaxQueuePollingInterval = TimeSpan.FromSeconds(1),
+            });
+
+            await resultWorker.StartAsync();
+            await eventWorker.StartAsync();
+            try
+            {
+                // 2. Lock the activity result while old rows keep the sentinel on page two.
+                const string InstanceId = "instance";
+                await SeedPagedHistoryAsync(resultWorker, InstanceId);
+                await resultWorker.SendTaskOrchestrationMessageAsync(new TaskMessage
+                {
+                    OrchestrationInstance = new OrchestrationInstance { InstanceId = InstanceId, ExecutionId = "current" },
+                    Event = new TaskCompletedEvent(-1, 0, "result"),
+                });
+                using var timeout = new CancellationTokenSource(StandardTimeout);
+                TaskOrchestrationWorkItem result = await resultWorker.LockNextTaskOrchestrationWorkItemAsync(
+                    StandardTimeout,
+                    timeout.Token);
+                Assert.IsNotNull(result);
+
+                // 3. Send a lone external event and choose when the result worker commits.
+                bool continueAsNew = change == HistoryChange.ContinueAsNewBetweenPages;
+                bool stale = change == HistoryChange.TaskCompletedAfterRead;
+                if (!stale)
+                {
+                    policy.AfterPage = page => page == 1
+                        ? CommitHistoryWorkItemAsync(resultWorker, result, continueAsNew)
+                        : Task.CompletedTask;
+                }
+
+                await eventWorker.SendTaskOrchestrationMessageAsync(new TaskMessage
+                {
+                    OrchestrationInstance = new OrchestrationInstance { InstanceId = InstanceId },
+                    Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+                });
+                TaskOrchestrationWorkItem workItem = await eventWorker.LockNextTaskOrchestrationWorkItemAsync(
+                    StandardTimeout,
+                    timeout.Token);
+                Assert.AreEqual(1, await GetControlQueueMessageCountAsync(eventWorker), "The external event was deleted.");
+                Assert.IsNotNull(workItem);
+
+                // 4. If the read finished first, reject the stale write and retry the event.
+                if (stale)
+                {
+                    Assert.IsFalse(workItem.OrchestrationRuntimeState.Events.OfType<TaskCompletedEvent>().Any());
+                    await CommitHistoryWorkItemAsync(resultWorker, result);
+                    var error = await Assert.ThrowsExceptionAsync<SessionAbortedException>(
+                        () => CommitHistoryWorkItemAsync(eventWorker, workItem));
+                    Assert.IsInstanceOfType(error.InnerException, typeof(DurableTaskStorageException));
+                    Assert.AreEqual((int)HttpStatusCode.PreconditionFailed, ((DurableTaskStorageException)error.InnerException).HttpStatusCode);
+                    OrchestrationHistory history = await resultWorker.TrackingStore.GetHistoryEventsAsync(InstanceId, "current");
+                    Assert.AreEqual("result", history.Events.OfType<TaskCompletedEvent>().Single().Result);
+                    Assert.IsFalse(history.Events.OfType<EventRaisedEvent>().Any());
+                    Assert.AreEqual(1, await GetControlQueueMessageCountAsync(eventWorker));
+                    await eventWorker.AbandonTaskOrchestrationWorkItemAsync(workItem);
+                    await eventWorker.ReleaseTaskOrchestrationWorkItemAsync(workItem);
+                    workItem = await eventWorker.LockNextTaskOrchestrationWorkItemAsync(
+                        StandardTimeout,
+                        timeout.Token);
+                    Assert.IsNotNull(workItem);
+                }
+
+                // 5. Save the event on the latest execution.
+                string executionId = continueAsNew ? "next" : "current";
+                Assert.AreEqual(0, await GetControlQueueMessageCountAsync(resultWorker));
+                Assert.AreEqual(executionId, workItem.OrchestrationRuntimeState.OrchestrationInstance.ExecutionId);
+                Assert.IsInstanceOfType(workItem.NewMessages.Single().Event, typeof(EventRaisedEvent));
+                await CommitHistoryWorkItemAsync(eventWorker, workItem);
+
+                // 6. Check the saved events and the queue.
+                OrchestrationHistory saved = await resultWorker.TrackingStore.GetHistoryEventsAsync(InstanceId, executionId);
+                CollectionAssert.AreEqual(
+                    new[] { "input" },
+                    saved.Events.OfType<EventRaisedEvent>().Select(e => e.Input).ToArray(),
+                    "The external event should be saved exactly once.");
+                if (!continueAsNew)
+                {
+                    CollectionAssert.AreEqual(
+                        new[] { "result" },
+                        saved.Events.OfType<TaskCompletedEvent>().Select(e => e.Result).ToArray(),
+                        "The external event overwrote the activity result.");
+                }
+
+                Assert.AreEqual(0, await GetControlQueueMessageCountAsync(eventWorker));
+            }
+            finally
+            {
+                await Task.WhenAll(resultWorker.StopAsync(isForced: true), eventWorker.StopAsync(isForced: true));
+                await Task.WhenAll(resultWorker.DeleteAsync(), eventWorker.DeleteAsync(deleteInstanceStore: false));
+            }
+        }
+
+        static async Task SeedPagedHistoryAsync(AzureStorageOrchestrationService worker, string instanceId)
+        {
+            foreach (string executionId in new[] { "previous", "current" })
+            {
+                OrchestrationHistory history = await worker.TrackingStore.GetHistoryEventsAsync(instanceId, expectedExecutionId: null);
+                OrchestrationRuntimeState state = StartExecution(instanceId, executionId);
+                state.AddEvent(new TaskScheduledEvent(0) { Name = "Activity" });
+                state.AddEvent(new OrchestratorCompletedEvent(-1));
+                if (executionId == "previous")
+                {
+                    state.AddEvent(new OrchestratorStartedEvent(-1));
+                    state.AddEvent(new TaskCompletedEvent(-1, 0, "old result"));
+                    state.AddEvent(new ExecutionCompletedEvent(1, "output", OrchestrationStatus.Completed));
+                    state.AddEvent(new OrchestratorCompletedEvent(-1));
+                }
+
+                await worker.TrackingStore.UpdateStateAsync(
+                    state,
+                    new OrchestrationRuntimeState(history.Events),
+                    instanceId,
+                    executionId,
+                    new OrchestrationETags { HistoryETag = history.ETag },
+                    history.TrackingStoreContext);
+            }
+        }
+
+        static OrchestrationRuntimeState StartExecution(string instanceId, string executionId)
+        {
+            var state = new OrchestrationRuntimeState();
+            state.AddEvent(new OrchestratorStartedEvent(-1));
+            state.AddEvent(new ExecutionStartedEvent(-1, string.Empty)
+            {
+                Name = "Orchestration",
+                OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceId, ExecutionId = executionId },
+            });
+            return state;
+        }
+
+        static async Task CommitHistoryWorkItemAsync(
+            AzureStorageOrchestrationService worker,
+            TaskOrchestrationWorkItem workItem,
+            bool continueAsNew = false)
+        {
+            OrchestrationRuntimeState state = workItem.OrchestrationRuntimeState;
+            state.AddEvent(new OrchestratorStartedEvent(-1));
+            state.AddEvent(workItem.NewMessages.Single().Event);
+            if (continueAsNew)
+            {
+                state = StartExecution(workItem.InstanceId, "next");
+            }
+
+            state.AddEvent(new OrchestratorCompletedEvent(-1));
+            await worker.CompleteTaskOrchestrationWorkItemAsync(
+                workItem,
+                state,
+                Array.Empty<TaskMessage>(),
+                Array.Empty<TaskMessage>(),
+                Array.Empty<TaskMessage>(),
+                null,
+                null);
+            await worker.ReleaseTaskOrchestrationWorkItemAsync(workItem);
         }
 
         [DataTestMethod]
