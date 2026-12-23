@@ -20,8 +20,6 @@ namespace DurableTask.AzureStorage.Tests
     using System.Threading;
     using System.Threading.Tasks;
     using Azure;
-    using Azure.Core;
-    using Azure.Core.Pipeline;
     using Azure.Data.Tables;
     using DurableTask.AzureStorage.Monitoring;
     using DurableTask.AzureStorage.Storage;
@@ -257,15 +255,9 @@ namespace DurableTask.AzureStorage.Tests
 
         async Task CreateHistoryStoreAsync()
         {
-            var options = new TableClientOptions();
-            options.AddPolicy(this.historyReadPolicy, HttpPipelinePosition.PerCall);
             var settings = TestHelpers.GetTestAzureStorageOrchestrationServiceSettings(enableExtendedSessions: false);
             settings.TaskHubName = "paging" + Guid.NewGuid().ToString("N").Substring(0, 12);
-            var defaults = settings.StorageAccountClientProvider;
-            settings.StorageAccountClientProvider = new StorageAccountClientProvider(
-                defaults.Blob,
-                defaults.Queue,
-                StorageServiceClientProvider.ForTable(TestHelpers.GetTestStorageAccountConnectionString(), options));
+            settings.StorageAccountClientProvider = this.historyReadPolicy.CreateClientProvider();
 
             var client = new AzureStorageClient(settings);
             this.historyStore = new AzureTableTrackingStore(client, new MessageManager(settings, client, settings.TaskHubName + "-largemessages"));
@@ -315,35 +307,6 @@ namespace DurableTask.AzureStorage.Tests
                 state.OrchestrationInstance.ExecutionId,
                 new OrchestrationETags { HistoryETag = history.ETag },
                 history.TrackingStoreContext);
-        }
-
-        sealed class HistoryReadPolicy : HttpPipelinePolicy
-        {
-            int pageNumber;
-
-            public int ReadCount { get; private set; }
-
-            public Func<int, Task> AfterPage { get; set; }
-
-            public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
-                => ProcessNext(message, pipeline);
-
-            public override async ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
-            {
-                if (message.Request.Method == RequestMethod.Get)
-                {
-                    // Keep pages small so a few events are enough to trigger paging.
-                    message.Request.Uri.AppendQuery("$top", "4");
-                    this.ReadCount++;
-                }
-
-                await ProcessNextAsync(message, pipeline);
-
-                if (this.AfterPage != null && message.Response.Headers.Contains("x-ms-continuation-NextRowKey"))
-                {
-                    await this.AfterPage(++this.pageNumber);
-                }
-            }
         }
     }
 }
