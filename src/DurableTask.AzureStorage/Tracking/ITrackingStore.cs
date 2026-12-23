@@ -158,11 +158,15 @@ namespace DurableTask.AzureStorage.Tracking
         /// <param name="executionStartedEvent">The Execution Started Event being queued</param>
         /// <param name="eTag">The eTag value to use for optimistic concurrency or <c>null</c> to overwrite any existing execution status.</param>
         /// <param name="inputPayloadOverride">An override value to use for the Input column. If not specified, uses <see cref="ExecutionStartedEvent.Input"/>.</param>
-        /// <param name="sequenceNumber">The migration sequence number, incremented by 1 by this method and stored for the instance. If an instance already exists, then the existing sequence number
-        /// should be passsed. If not, "0" should be passed such that the first value stored for this instance is "1".</param>
+        /// <param name="sequenceNumber">The current migration sequence, or zero for the first write.</param>
         /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
         /// <returns>Returns <c>true</c> if the record was created successfully; <c>false</c> otherwise.</returns>
-        Task<bool> SetNewExecutionAsync(ExecutionStartedEvent executionStartedEvent, ETag? eTag, string inputPayloadOverride, long sequenceNumber, CancellationToken cancellationToken = default);
+        Task<bool> SetNewExecutionAsync(
+            ExecutionStartedEvent executionStartedEvent,
+            ETag? eTag,
+            string inputPayloadOverride,
+            long sequenceNumber,
+            CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Used to update a state in the tracking store to pending whenever a rewind is initiated from the client

@@ -91,6 +91,7 @@ namespace DurableTask.AzureStorage.Tracking
             {
                 this.modifiedInstancesQueue = new ModifiedInstancesQueue(azureStorageClient);
             }
+
             this.settings = this.azureStorageClient.Settings;
             this.stats = this.azureStorageClient.Stats;
             this.taskHubName = settings.TaskHubName;
@@ -596,6 +597,12 @@ namespace DurableTask.AzureStorage.Tracking
                 tableEntity.ETag,
                 this.GetSequenceNumber(tableEntity.SequenceNumber, tableEntity.MigrationId));
         }
+
+        long? GetSequenceNumber(long? sequenceNumber, Guid? migrationId)
+        {
+            // Ignore sequence numbers left by earlier migrations.
+            return this.migrationId.HasValue && this.migrationId == migrationId ? sequenceNumber : null;
+        }
 #nullable disable
         Task<OrchestrationState> ConvertFromAsync(OrchestrationInstanceStatus tableEntity, CancellationToken cancellationToken)
         {
@@ -1021,26 +1028,23 @@ namespace DurableTask.AzureStorage.Tracking
             };
             SetParentInstance(entity, executionStartedEvent.ParentInstance);
 
-            long expectedSequenceNumber = sequenceNumber + 1;
-            if (this.IsMigrationActive)
+            if (this.migrationId.HasValue)
             {
+                long expectedSequenceNumber = sequenceNumber + 1;
+
+                // Notify first so a crash after the table write cannot hide the new execution.
                 await this.modifiedInstancesQueue.AddInstanceAsync(
                     executionStartedEvent.OrchestrationInstance.InstanceId,
                     expectedSequenceNumber,
                     cancellationToken);
+
+                entity[SequenceNumberProperty] = expectedSequenceNumber;
+                entity[MigrationIdProperty] = this.migrationId.Value;
             }
 
             // It is possible that the queue message was small enough to be written directly to a queue message,
             // not a blob, but is too large to be written to a table property.
             await this.CompressLargeMessageAsync(entity, listOfBlobs: null, cancellationToken: cancellationToken);
-
-            // Overwriting an existing row (a recreate, or a purged instance whose row we kept with only a sequence
-            // number) replaces the whole row, so carry forward the existing sequence number, incremented.
-            if (this.IsMigrationActive)
-            {
-                entity[SequenceNumberProperty] = expectedSequenceNumber;
-                entity[MigrationIdProperty] = this.migrationId;
-            }
 
             Stopwatch stopwatch = Stopwatch.StartNew();
             try
@@ -1173,13 +1177,6 @@ namespace DurableTask.AzureStorage.Tracking
 
         /// <inheritdoc />
         public override bool IsMigrationActive => this.migrationId.HasValue;
-
-        long? GetSequenceNumber(long? sequenceNumber, Guid? migrationId)
-        {
-            // If the stored migration ID does not match the current migration ID, this sequence number was written
-            // by an old migration attempt and should be discarded
-            return migrationId != this.migrationId ? null : sequenceNumber;
-        }
 
         /// <summary>
         /// Returns the next per-instance sequence number to persist on the instance and history tables while a

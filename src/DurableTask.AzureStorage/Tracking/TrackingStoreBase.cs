@@ -93,7 +93,12 @@ namespace DurableTask.AzureStorage.Tracking
         }
 
         /// <inheritdoc />
-        public abstract Task<bool> SetNewExecutionAsync(ExecutionStartedEvent executionStartedEvent, ETag? eTag, string inputStatusOverride, long sequenceNumber, CancellationToken cancellationToken = default);
+        public abstract Task<bool> SetNewExecutionAsync(
+            ExecutionStartedEvent executionStartedEvent,
+            ETag? eTag,
+            string inputStatusOverride,
+            long sequenceNumber,
+            CancellationToken cancellationToken = default);
 
         /// <inheritdoc />
         public virtual Task UpdateStatusForRewindAsync(string instanceId, ETag eTag, long? sequenceNumber = null, CancellationToken cancellationToken = default)

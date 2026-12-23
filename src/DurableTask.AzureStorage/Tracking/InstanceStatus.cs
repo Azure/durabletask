@@ -34,7 +34,7 @@ namespace DurableTask.AzureStorage.Tracking
 
         public ETag ETag { get; }
 
-        // Per-instance migration sequence number, when present on the instance row.
+        // Only the current migration can reuse this sequence number.
         public long? SequenceNumber { get; }
     }
 }

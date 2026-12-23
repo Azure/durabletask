@@ -39,14 +39,13 @@ namespace DurableTask.AzureStorage
         public string Tags { get; set; }
 
         /// <summary>
-        /// Per-instance sequence number used during migration to track state updates, incremented on every
-        /// write to the instance status table. Treated as null if MigrationId does not match the current migration
-        /// attempt. The first write for an attempt sets it to 1, and subsequent writes increment it (including purges).
+        /// The first write in each migration starts at 1, even if the instance ID was used before
+        /// (either before migration started, or in a prior migration).
         /// </summary>
         public long? SequenceNumber { get; set; }
 
         /// <summary>
-        /// Identifies the migration attempt that wrote SequenceNumber.
+        /// Identifies the migration that wrote this sequence number.
         /// </summary>
         public Guid? MigrationId { get; set; }
 

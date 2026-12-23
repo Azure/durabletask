@@ -101,7 +101,7 @@ namespace DurableTask.AzureStorage.Tracking
             ExecutionStartedEvent executionStartedEvent,
             ETag? eTag /* not used */,
             string inputStatusOverride,
-            long sequenceNumber /* not used */,
+            long sequenceNumber,
             CancellationToken cancellationToken = default)
         {
             var orchestrationState = new OrchestrationState()

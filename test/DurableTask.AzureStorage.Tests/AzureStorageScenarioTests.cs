@@ -1659,7 +1659,12 @@ namespace DurableTask.AzureStorage.Tests
                         Name = "NewExecution", Version = string.Empty,
                         OrchestrationInstance = new OrchestrationInstance { InstanceId = instanceId, ExecutionId = "new-execution" },
                     };
-                    Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(started, eTag, inputPayloadOverride: null, sequenceNumber: 0, cancellationToken: token));
+                    Assert.IsTrue(await service.TrackingStore.SetNewExecutionAsync(
+                        started,
+                        eTag,
+                        inputPayloadOverride: null,
+                        sequenceNumber: 0,
+                        cancellationToken: token));
                     InstanceStatus pending = await service.TrackingStore.FetchInstanceStatusAsync(instanceId, token);
                     var runtime = new OrchestrationRuntimeState();
                     runtime.AddEvent(new OrchestratorStartedEvent(-1));
