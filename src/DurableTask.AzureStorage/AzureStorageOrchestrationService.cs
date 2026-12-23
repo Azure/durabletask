@@ -907,7 +907,7 @@ namespace DurableTask.AzureStorage
 
                     string warningMessage = await this.IsExecutableInstanceAsync(
                         session.RuntimeState,
-                        session.ETags.HistoryETag,
+                        session.ConcurrencyTags,
                         orchestrationWorkItem.NewMessages,
                         settings.AllowReplayingTerminalInstances,
                         cancellationToken);
@@ -1188,7 +1188,7 @@ namespace DurableTask.AzureStorage
 
         async Task<string> IsExecutableInstanceAsync(
             OrchestrationRuntimeState runtimeState,
-            ETag? historyETag,
+            OrchestrationConcurrencyTags concurrencyTags,
             IList<TaskMessage> newMessages,
             bool allowReplayingTerminalInstances,
             CancellationToken cancellationToken)
@@ -1237,7 +1237,12 @@ namespace DurableTask.AzureStorage
                         runtimeState.OrchestrationInstance.InstanceId,
                         runtimeState.OrchestrationInstance.ExecutionId,
                         runtimeState,
-                        new OrchestrationETags { HistoryETag = historyETag, InstanceETag = instanceStatus?.ETag },
+                        new OrchestrationConcurrencyTags
+                        {
+                            HistoryETag = concurrencyTags.HistoryETag,
+                            InstanceETag = instanceStatus?.ETag,
+                            SequenceNumber = concurrencyTags.SequenceNumber,
+                        },
                         cancellationToken);
                 }
                 if (!allowReplayingTerminalInstances)
@@ -1365,7 +1370,14 @@ namespace DurableTask.AzureStorage
             // will result in a duplicate replay of the orchestration with no side-effects.
             try
             {
-                await this.trackingStore.UpdateStateAsync(runtimeState, workItem.OrchestrationRuntimeState, instanceId, executionId, session.ETags, session.TrackingStoreContext);
+                await this.trackingStore.UpdateStateAsync(
+                    runtimeState,
+                    workItem.OrchestrationRuntimeState,
+                    instanceId,
+                    executionId,
+                    session.ConcurrencyTags,
+                    session.TrackingStoreContext);
+
                 // update the runtime state and execution id stored in the session
                 session.UpdateRuntimeState(runtimeState);
 

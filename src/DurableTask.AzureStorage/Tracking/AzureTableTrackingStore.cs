@@ -239,7 +239,15 @@ namespace DurableTask.AzureStorage.Tracking
                 checkpointCompletionTime,
                 string.Join(",", historyEvents.Skip(Math.Max(0, historyEvents.Count - 10)).Select(e => e.EventType.ToString())));
 
-            return new OrchestrationHistory(historyEvents, checkpointCompletionTime, eTagValue, trackingStoreContext);
+            long? sequenceNumber = this.GetSequenceNumber(
+                sentinel?.GetInt64(SequenceNumberProperty),
+                sentinel?.GetGuid(MigrationIdProperty));
+            return new OrchestrationHistory(
+                historyEvents,
+                checkpointCompletionTime,
+                eTagValue,
+                trackingStoreContext,
+                sequenceNumber);
         }
 
         async Task<TableQueryResults<TableEntity>> ReadHistoryAsync(
@@ -1063,12 +1071,15 @@ namespace DurableTask.AzureStorage.Tracking
         }
 
         /// <inheritdoc />
+        public override bool IsMigrationActive => this.migrationId.HasValue;
+
+        /// <inheritdoc />
         public override async Task UpdateStateAsync(
             OrchestrationRuntimeState newRuntimeState,
             OrchestrationRuntimeState oldRuntimeState,
             string instanceId,
             string executionId,
-            OrchestrationETags eTags,
+            OrchestrationConcurrencyTags concurrencyTags,
             object trackingStoreContext,
             CancellationToken cancellationToken = default)
         {
@@ -1094,6 +1105,18 @@ namespace DurableTask.AzureStorage.Tracking
                 ["LastUpdatedTime"] = newEvents.Last().Timestamp,
                 ["TaskHubName"] = this.settings.TaskHubName,
             };
+
+            // Notify first. All history batches and the instance row share this checkpoint's sequence.
+            if (this.IsMigrationActive)
+            {
+                concurrencyTags.SequenceNumber = concurrencyTags.SequenceNumber.GetValueOrDefault() + 1;
+                instanceEntity[SequenceNumberProperty] = concurrencyTags.SequenceNumber;
+                instanceEntity[MigrationIdProperty] = this.migrationId;
+                await this.modifiedInstancesQueue.AddInstanceAsync(
+                    instanceId,
+                    concurrencyTags.SequenceNumber.Value,
+                    cancellationToken);
+            }
 
             // The parent is written on every checkpoint, not just the one carrying ExecutionStarted, so that
             // it is always merged together with the ExecutionId above. Because the Instances row is keyed
@@ -1221,7 +1244,7 @@ namespace DurableTask.AzureStorage.Tracking
                 // Table storage only supports inserts of up to 100 entities at a time or 4 MB at a time.
                 if (historyEventBatch.Count == 99 || estimatedBytes > 3 * 1024 * 1024 /* 3 MB */)
                 {
-                    eTags.HistoryETag = await this.UploadHistoryBatch(
+                    concurrencyTags.HistoryETag = await this.UploadHistoryBatch(
                         instanceId,
                         sanitizedInstanceId,
                         executionId,
@@ -1230,7 +1253,8 @@ namespace DurableTask.AzureStorage.Tracking
                         allEvents.Count,
                         episodeNumber,
                         estimatedBytes,
-                        eTags.HistoryETag,
+                        concurrencyTags.HistoryETag,
+                        concurrencyTags.SequenceNumber,
                         isFinalBatch: isFinalEvent,
                         cancellationToken: cancellationToken);
 
@@ -1241,10 +1265,10 @@ namespace DurableTask.AzureStorage.Tracking
                 }
             }
 
-            // First persistence step is to commit history to the history table. Messages must come after.
+            // Finish writing history before updating the instance row.
             if (historyEventBatch.Count > 0)
             {
-                eTags.HistoryETag = await this.UploadHistoryBatch(
+                concurrencyTags.HistoryETag = await this.UploadHistoryBatch(
                     instanceId,
                     sanitizedInstanceId,
                     executionId,
@@ -1253,12 +1277,13 @@ namespace DurableTask.AzureStorage.Tracking
                     allEvents.Count,
                     episodeNumber,
                     estimatedBytes,
-                    eTags.HistoryETag,
+                    concurrencyTags.HistoryETag,
+                    concurrencyTags.SequenceNumber,
                     isFinalBatch: true,
                     cancellationToken: cancellationToken);
             }
 
-            eTags.InstanceETag = await this.UpdateInstanceTableAsync(instanceEntity, eTags.InstanceETag, instanceId, executionId, runtimeStatus, episodeNumber);
+            concurrencyTags.InstanceETag = await this.UpdateInstanceTableAsync(instanceEntity, concurrencyTags.InstanceETag, instanceId, executionId, runtimeStatus, episodeNumber);
 
             // finally, delete orphaned blobs from the previous execution history.
             // We had to wait until the new history has committed to make sure the blobs are no longer necessary.
@@ -1277,7 +1302,7 @@ namespace DurableTask.AzureStorage.Tracking
             string instanceId,
             string executionId,
             OrchestrationRuntimeState runtimeState,
-            OrchestrationETags eTags,
+            OrchestrationConcurrencyTags eTags,
             CancellationToken cancellationToken = default)
         {
             if (runtimeState.OrchestrationStatus != OrchestrationStatus.Completed &&
@@ -1298,6 +1323,13 @@ namespace DurableTask.AzureStorage.Tracking
             {
                 throw new DurableTaskStorageException(new RequestFailedException(
                     412, "The history changed before its terminal status could be restored.", "UpdateConditionNotSatisfied", null));
+            }
+
+            // Reuse the checkpoint sequence, or start at 1 if history predates migration.
+            long sequenceNumber = eTags.SequenceNumber is > 0 ? eTags.SequenceNumber.Value : 1;
+            if (this.IsMigrationActive)
+            {
+                await this.modifiedInstancesQueue.AddInstanceAsync(instanceId, sequenceNumber, cancellationToken);
             }
 
             string sanitizedInstanceId = KeySanitation.EscapePartitionKey(instanceId);
@@ -1389,6 +1421,12 @@ namespace DurableTask.AzureStorage.Tracking
             }
 
             Stopwatch orchestrationInstanceUpdateStopwatch = Stopwatch.StartNew();
+
+            if (this.IsMigrationActive)
+            {
+                instanceEntity[SequenceNumberProperty] = sequenceNumber;
+                instanceEntity[MigrationIdProperty] = this.migrationId;
+            }
 
             // Do not overwrite an instance row that changed after we read it.
             // In particular, this guards against the race condition where an instance row was not committed for a failed history, and the
@@ -1582,7 +1620,15 @@ namespace DurableTask.AzureStorage.Tracking
             string filter = $"{AzureTableQueryFilter.PartitionKeyEquals(instanceId)} and {AzureTableQueryFilter.ColumnEquals(nameof(ITableEntity.RowKey), SentinelRowKey)}";
             return this.HistoryTable.ExecuteQueryAsync<TableEntity>(
                 filter,
-                select: new[] { RowKeyProperty, nameof(OrchestrationInstance.ExecutionId), CheckpointCompletedTimestampProperty },
+                // A paged read can return only this row when the execution changes.
+                select: new[]
+                {
+                    RowKeyProperty,
+                    nameof(OrchestrationInstance.ExecutionId),
+                    CheckpointCompletedTimestampProperty,
+                    SequenceNumberProperty,
+                    MigrationIdProperty,
+                },
                 cancellationToken: cancellationToken)
                 .GetResultsAsync(cancellationToken: cancellationToken);
         }
@@ -1609,6 +1655,7 @@ namespace DurableTask.AzureStorage.Tracking
             int episodeNumber,
             int estimatedBatchSizeInBytes,
             ETag? eTagValue,
+            long? migrationSequenceNumber,
             bool isFinalBatch,
             CancellationToken cancellationToken)
         {
@@ -1622,6 +1669,12 @@ namespace DurableTask.AzureStorage.Tracking
             if (isFinalBatch)
             {
                 sentinelEntity[CheckpointCompletedTimestampProperty] = DateTime.UtcNow;
+            }
+
+            if (migrationSequenceNumber.HasValue)
+            {
+                sentinelEntity[SequenceNumberProperty] = migrationSequenceNumber.Value;
+                sentinelEntity[MigrationIdProperty] = this.migrationId;
             }
 
             if (eTagValue != null)
@@ -1706,7 +1759,7 @@ namespace DurableTask.AzureStorage.Tracking
 
             ETag? newEtag = null;
 
-            if (!this.settings.UseInstanceTableEtag)
+            if (!this.settings.UseInstanceTableEtag && !this.IsMigrationActive)
             {
                 await this.InstancesTable.InsertOrMergeEntityAsync(instanceEntity);
             }

@@ -1570,11 +1570,18 @@ namespace DurableTask.AzureStorage.Tests
 
                 // 3. The worker's recovery check must reject the old history and preserve Pending.
                 MethodInfo check = typeof(AzureStorageOrchestrationService).GetMethod(
-                    "IsExecutableInstanceAsync", BindingFlags.Instance | BindingFlags.NonPublic);
-                var recovery = (Task<string>)check.Invoke(service, new object[]
-                {
-                    staleRuntime, stale.ETag, new List<TaskMessage>(), allowReplayingTerminalInstances, CancellationToken.None,
-                });
+                    "IsExecutableInstanceAsync",
+                    BindingFlags.Instance | BindingFlags.NonPublic);
+                Task<string> recovery = (Task<string>)check.Invoke(
+                    service,
+                    new object[]
+                    {
+                        staleRuntime,
+                        new OrchestrationConcurrencyTags { HistoryETag = stale.ETag, SequenceNumber = stale.SequenceNumber },
+                        new List<TaskMessage>(),
+                        allowReplayingTerminalInstances,
+                        CancellationToken.None,
+                    });
                 DurableTaskStorageException error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(async () => await recovery);
                 Assert.AreEqual(412, error.HttpStatusCode);
                 Assert.AreEqual(OrchestrationStatus.Pending,
@@ -1669,8 +1676,14 @@ namespace DurableTask.AzureStorage.Tests
                     runtime.AddEvent(started);
                     runtime.AddEvent(new ExecutionCompletedEvent(0, "new-output", OrchestrationStatus.Completed));
                     runtime.AddEvent(new OrchestratorCompletedEvent(-1));
-                    await service.TrackingStore.UpdateStateAsync(runtime, new OrchestrationRuntimeState(), instanceId, "new-execution",
-                        new OrchestrationETags { HistoryETag = rewound.ETag, InstanceETag = pending.ETag }, rewound.TrackingStoreContext, token);
+                    await service.TrackingStore.UpdateStateAsync(
+                        runtime,
+                        new OrchestrationRuntimeState(),
+                        instanceId,
+                        "new-execution",
+                        new OrchestrationConcurrencyTags { HistoryETag = rewound.ETag, InstanceETag = pending.ETag },
+                        rewound.TrackingStoreContext,
+                        token);
                     replacement = await service.TrackingStore.FetchInstanceStatusAsync(instanceId, token);
                     replacementHistory = await service.TrackingStore.GetHistoryEventsAsync(instanceId, "new-execution", token);
                 });
@@ -1710,8 +1723,10 @@ namespace DurableTask.AzureStorage.Tests
                 await service.TrackingStore.UpdateStatusForRewindAsync("instance", status.ETag);
                 DurableTaskStorageException error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(() =>
                     service.TrackingStore.UpdateInstanceStatusForCompletedOrchestrationAsync(
-                        "instance", "execution", new OrchestrationRuntimeState(history.Events),
-                        new OrchestrationETags { HistoryETag = history.ETag, InstanceETag = status.ETag }));
+                        "instance",
+                        "execution",
+                        new OrchestrationRuntimeState(history.Events),
+                        new OrchestrationConcurrencyTags { HistoryETag = history.ETag, InstanceETag = status.ETag }));
 
                 // 3. The stale conditional write must leave the rewound status intact.
                 Assert.AreEqual(412, error.HttpStatusCode);
@@ -1875,8 +1890,13 @@ namespace DurableTask.AzureStorage.Tests
                 runtime.AddEvent(new ExecutionCompletedEvent(2, "failure", OrchestrationStatus.Failed));
             }
             runtime.AddEvent(new OrchestratorCompletedEvent(-1));
-            await service.TrackingStore.UpdateStateAsync(runtime, new OrchestrationRuntimeState(), instanceId, "execution",
-                new OrchestrationETags { HistoryETag = previous.ETag, InstanceETag = status?.ETag }, previous.TrackingStoreContext);
+            await service.TrackingStore.UpdateStateAsync(
+                runtime,
+                new OrchestrationRuntimeState(),
+                instanceId,
+                "execution",
+                new OrchestrationConcurrencyTags { HistoryETag = previous.ETag, InstanceETag = status?.ETag },
+                previous.TrackingStoreContext);
         }
 
         /// <summary>
@@ -3718,7 +3738,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(),
                     instanceId,
                     executionId,
-                    new OrchestrationETags { HistoryETag = emptyHistory.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = emptyHistory.ETag },
                     emptyHistory.TrackingStoreContext);
 
                 var controlQueue = service.AllControlQueues.Single();
@@ -3932,7 +3952,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(history.Events),
                     instanceId,
                     executionId,
-                    new OrchestrationETags { HistoryETag = history.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = history.ETag, SequenceNumber = history.SequenceNumber },
                     history.TrackingStoreContext);
             }
         }
@@ -4032,7 +4052,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(),
                     instanceId,
                     oldExecutionId,
-                    new OrchestrationETags { HistoryETag = emptyHistory.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = emptyHistory.ETag },
                     emptyHistory.TrackingStoreContext);
 
                 var newInstance = new OrchestrationInstance
@@ -5085,7 +5105,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(),
                     instanceId,
                     currentExecutionId,
-                    new OrchestrationETags { HistoryETag = emptyHistory.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = emptyHistory.ETag },
                     emptyHistory.TrackingStoreContext);
 
                 var controlQueue = service.AllControlQueues.Single();
@@ -5165,7 +5185,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(currentHistory.Events),
                     instanceId,
                     futureExecutionId,
-                    new OrchestrationETags { HistoryETag = currentHistory.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = currentHistory.ETag },
                     currentHistory.TrackingStoreContext);
 
                 await Task.Delay(settings.ControlQueueVisibilityTimeout + TimeSpan.FromSeconds(1));

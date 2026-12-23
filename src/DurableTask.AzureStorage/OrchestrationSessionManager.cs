@@ -19,7 +19,6 @@ namespace DurableTask.AzureStorage
     using System.Linq;
     using System.Threading;
     using System.Threading.Tasks;
-    using Azure;
     using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Monitoring;
@@ -60,6 +59,10 @@ namespace DurableTask.AzureStorage
         }
 
         internal IEnumerable<ControlQueue> Queues => this.ownedControlQueues.Values;
+
+        bool AttachInstanceTableETag => this.settings.UseInstanceTableEtag || this.trackingStore.IsMigrationActive;
+
+        bool AttachSequenceNumber => this.trackingStore.IsMigrationActive;
 
         // The time to wait before a failed orchestration state prefetch is tried again. Tests can set a shorter time.
         internal TimeSpan PrefetchRetryDelay { get; set; } = TimeSpan.FromSeconds(5);
@@ -291,9 +294,9 @@ namespace DurableTask.AzureStorage
                 {
                     // Happy path: The message matches the table status. Alternatively, if the table doesn't have an ExecutionId field (older clients, pre-v1.8.5),
                     // then we have no way of knowing if it's a duplicate. Either way, allow it to run.
-                    if (this.settings.UseInstanceTableEtag)
+                    if (this.AttachInstanceTableETag)
                     {
-                        message.MessageMetadata = remoteInstance.ETag;
+                        message.MessageMetadata = remoteInstance;
                     }
                 }
                 else if (expectedGeneration == remoteInstance?.State.Generation &&
@@ -495,9 +498,13 @@ namespace DurableTask.AzureStorage
                     if (targetBatch == null)
                     {
                         targetBatch = new PendingMessageBatch(controlQueue, instanceId, executionId);
-                        if (this.settings.UseInstanceTableEtag && data.MessageMetadata is ETag instanceEtag)
+                        if (this.AttachInstanceTableETag && data.MessageMetadata is InstanceStatus instanceStatus)
                         {
-                            targetBatch.ETags.InstanceETag = instanceEtag;
+                            targetBatch.ConcurrencyTags.InstanceETag = instanceStatus.ETag;
+                            if (this.AttachSequenceNumber)
+                            {
+                                targetBatch.ConcurrencyTags.SequenceNumber = instanceStatus.SequenceNumber ?? 0;
+                            }
                         }
                         node = this.pendingOrchestrationMessageBatches.AddLast(targetBatch);
 
@@ -542,22 +549,36 @@ namespace DurableTask.AzureStorage
                        cancellationToken);
 
                     batch.OrchestrationState = new OrchestrationRuntimeState(history.Events);
-                    batch.ETags.HistoryETag = history.ETag;
+                    batch.ConcurrencyTags.HistoryETag = history.ETag;
                     batch.LastCheckpointTime = history.LastCheckpointTime;
                     batch.TrackingStoreContext = history.TrackingStoreContext;
+
+                    // A worker can save history and fail before it updates the instance row.
+                    if (this.AttachSequenceNumber && history.SequenceNumber.HasValue)
+                    {
+                        batch.ConcurrencyTags.SequenceNumber = Math.Max(
+                            batch.ConcurrencyTags.SequenceNumber.GetValueOrDefault(),
+                            history.SequenceNumber.Value);
+                    }
                 }
 
                 // Try to get the instance ETag from the tracking store if it wasn't already provided.
                 // This is not in the history check above, so that a retry loads the instance ETag again
                 // when an earlier attempt loaded the history but failed to load the instance ETag.
-                if (this.settings.UseInstanceTableEtag && batch.ETags.InstanceETag == null)
+                if (this.AttachInstanceTableETag && batch.ConcurrencyTags.InstanceETag == null)
                 {
                     InstanceStatus? instanceStatus = await this.trackingStore.FetchInstanceStatusAsync(
                         batch.OrchestrationInstanceId,
                         cancellationToken);
                     // The instance could not exist in the case that these messages are for the first execution of a suborchestration,
                     // or an entity-started orchestration, for example
-                    batch.ETags.InstanceETag = instanceStatus?.ETag;
+                    batch.ConcurrencyTags.InstanceETag = instanceStatus?.ETag;
+                    if (this.AttachSequenceNumber)
+                    {
+                        batch.ConcurrencyTags.SequenceNumber = Math.Max(
+                            batch.ConcurrencyTags.SequenceNumber.GetValueOrDefault(),
+                            instanceStatus?.SequenceNumber ?? 0);
+                    }
                 }
 
                 if (this.settings.UseSeparateQueueForEntityWorkItems
@@ -630,7 +651,7 @@ namespace DurableTask.AzureStorage
                             nextBatch.ControlQueue,
                             nextBatch.Messages,
                             nextBatch.OrchestrationState,
-                            nextBatch.ETags,
+                            nextBatch.ConcurrencyTags,
                             nextBatch.LastCheckpointTime,
                             nextBatch.TrackingStoreContext,
                             this.settings.ExtendedSessionIdleTimeout,
@@ -791,7 +812,7 @@ namespace DurableTask.AzureStorage
                 }
             }
 
-            public OrchestrationETags ETags { get; } = new OrchestrationETags();
+            public OrchestrationConcurrencyTags ConcurrencyTags { get; } = new OrchestrationConcurrencyTags();
 
             public DateTime LastCheckpointTime { get; set; }
 

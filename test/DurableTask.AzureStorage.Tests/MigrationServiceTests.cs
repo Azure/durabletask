@@ -24,6 +24,7 @@ namespace DurableTask.AzureStorage.Tests
     using DurableTask.AzureStorage.Storage;
     using DurableTask.Core;
     using DurableTask.Core.Entities;
+    using DurableTask.Core.Exceptions;
     using DurableTask.Core.History;
     using Microsoft.VisualStudio.TestTools.UnitTesting;
     using Newtonsoft.Json.Linq;
@@ -322,6 +323,210 @@ namespace DurableTask.AzureStorage.Tests
             Assert.IsFalse(row.ContainsKey("MigrationId"));
             Assert.IsFalse(row.ContainsKey("SequenceNumber"));
             Assert.IsFalse((await this.GetModifiedQueue(0).ExistsAsync()).Value);
+        }
+
+        [DataTestMethod]
+        [DataRow(true, false)]
+        [DataRow(false, true)]
+        public async Task Checkpoint_WritesOneSequenceAcrossHistoryBatches(
+            bool migrating,
+            bool useInstanceTableEtag)
+        {
+            // 1. Only migration needs a notification queue.
+            this.settings.UseInstanceTableEtag = useInstanceTableEtag;
+            QueueClient queue = this.GetModifiedQueue(0);
+            if (migrating)
+            {
+                await queue.CreateAsync();
+            }
+
+            using AzureStorageOrchestrationService service = migrating
+                ? new(this.settings, this.migrationId)
+                : new(this.settings);
+            await service.StartAsync();
+            try
+            {
+                TaskHubClient client = new(service);
+                await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+                if (migrating)
+                {
+                    await AssertNotificationAsync(queue, "target", 1);
+                    await queue.ClearMessagesAsync();
+                }
+
+                // 2. Save more events than fit in one table transaction.
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                TaskOrchestrationWorkItem item = await LockStartAsync(service, timeout.Token);
+                for (int i = 0; i < 100; i++)
+                {
+                    item.OrchestrationRuntimeState.AddEvent(new EventRaisedEvent(-1, "input") { Name = "signal" });
+                }
+
+                await CommitAsync(service, item);
+
+                // 3. Both tables and the single notification describe the same checkpoint.
+                TableEntity instance = (await this.GetInstanceTable().GetEntityAsync<TableEntity>("target", "")).Value;
+                TableEntity sentinel = (await this.GetHistoryTable().GetEntityAsync<TableEntity>("target", "sentinel")).Value;
+                Assert.IsTrue(sentinel.GetBoolean("IsCheckpointComplete") == true);
+                foreach (TableEntity row in new[] { instance, sentinel })
+                {
+                    Assert.AreEqual(migrating ? this.migrationId : (Guid?)null, row.GetGuid("MigrationId"));
+                    Assert.AreEqual(migrating ? 2L : (long?)null, row.GetInt64("SequenceNumber"));
+                }
+
+                if (migrating)
+                {
+                    await AssertNotificationAsync(queue, "target", 2);
+                }
+                else
+                {
+                    Assert.IsFalse((await queue.ExistsAsync()).Value);
+                }
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        [DataTestMethod]
+        [DataRow(false, 3L)]
+        [DataRow(true, 2L)]
+        public async Task CheckpointDuringMigration_ResumesFromHistoryAfterInstanceWriteFails(
+            bool completed,
+            long expectedSequence)
+        {
+            // 1. Lock the start at sequence 1 with the usual instance ETag setting off.
+            this.settings.UseInstanceTableEtag = false;
+            this.settings.MaxQueuePollingInterval = TimeSpan.FromMilliseconds(100);
+            QueueClient queue = this.GetModifiedQueue(0);
+            await queue.CreateAsync();
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            await service.StartAsync();
+            try
+            {
+                TaskHubClient client = new(service);
+                OrchestrationInstance target = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                TaskOrchestrationWorkItem item = await LockStartAsync(service, timeout.Token);
+                await queue.ClearMessagesAsync();
+
+                // 2. Change the instance ETag so only history commits at sequence 2.
+                TableClient instances = this.GetInstanceTable();
+                TableEntity pending = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+                await instances.UpdateEntityAsync(new TableEntity("target", "") { ["CustomStatus"] = "changed" }, pending.ETag);
+
+                if (completed)
+                {
+                    item.OrchestrationRuntimeState.AddEvent(new ExecutionCompletedEvent(-1, "done", OrchestrationStatus.Completed));
+                }
+
+                SessionAbortedException error = await Assert.ThrowsExceptionAsync<SessionAbortedException>(() => CommitAsync(service, item));
+                Assert.IsInstanceOfType(error.InnerException, typeof(DurableTaskStorageException));
+                Assert.AreEqual(412, ((DurableTaskStorageException)error.InnerException!).HttpStatusCode);
+                TableClient history = this.GetHistoryTable();
+                TableEntity saved = (await history.GetEntityAsync<TableEntity>("target", "sentinel")).Value;
+                Assert.AreEqual(2L, saved.GetInt64("SequenceNumber"));
+                Assert.AreEqual(1L, (await instances.GetEntityAsync<TableEntity>("target", "")).Value.GetInt64("SequenceNumber"));
+                await AssertNotificationAsync(queue, "target", 2);
+                await queue.ClearMessagesAsync();
+
+                // 3. Repair a completed instance or save the next event on a running instance.
+                await client.RaiseEventAsync(target, "next", "input");
+                TaskOrchestrationWorkItem next = await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.MaxValue, timeout.Token);
+                if (completed)
+                {
+                    Assert.IsNull(next);
+                }
+                else
+                {
+                    Assert.IsNotNull(next);
+                    next.OrchestrationRuntimeState.AddEvent(new OrchestratorStartedEvent(-1));
+                    next.OrchestrationRuntimeState.AddEvent(next.NewMessages.Single().Event);
+                    next.OrchestrationRuntimeState.AddEvent(new ExecutionCompletedEvent(-1, "done", OrchestrationStatus.Completed));
+                    await CommitAsync(service, next);
+                }
+
+                // 4. Only new work advances the history sequence.
+                TableEntity row = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+                TableEntity sentinel = (await history.GetEntityAsync<TableEntity>("target", "sentinel")).Value;
+                Assert.AreEqual(nameof(OrchestrationStatus.Completed), row.GetString("RuntimeStatus"));
+                Assert.AreEqual(this.migrationId, row.GetGuid("MigrationId"));
+                Assert.AreEqual(this.migrationId, sentinel.GetGuid("MigrationId"));
+                Assert.AreEqual(expectedSequence, row.GetInt64("SequenceNumber"));
+                Assert.AreEqual(expectedSequence, sentinel.GetInt64("SequenceNumber"));
+                Assert.AreEqual(completed, saved.ETag == sentinel.ETag, "Recovery must leave the completed history unchanged.");
+                await AssertNotificationAsync(queue, "target", expectedSequence);
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task CheckpointDuringMigration_FailedNotificationPreventsHistoryWrite()
+        {
+            // 1. Remove the queue after creation so the checkpoint cannot notify migration.
+            QueueClient queue = this.GetModifiedQueue(0);
+            await queue.CreateAsync();
+            using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+            await service.StartAsync();
+            try
+            {
+                TaskHubClient client = new(service);
+                await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                TaskOrchestrationWorkItem item = await LockStartAsync(service, timeout.Token);
+                await queue.DeleteAsync();
+
+                // 2. The failed notification leaves the pending row and empty history intact.
+                DurableTaskStorageException error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(() => CommitAsync(service, item));
+                Assert.AreEqual(404, error.HttpStatusCode);
+                TableEntity row = (await this.GetInstanceTable().GetEntityAsync<TableEntity>("target", "")).Value;
+                Assert.AreEqual(nameof(OrchestrationStatus.Pending), row.GetString("RuntimeStatus"));
+                Assert.AreEqual(1L, row.GetInt64("SequenceNumber"));
+                Assert.IsFalse((await this.GetHistoryTable().GetEntityIfExistsAsync<TableEntity>("target", "sentinel")).HasValue);
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
+        static async Task<TaskOrchestrationWorkItem> LockStartAsync(
+            AzureStorageOrchestrationService service,
+            CancellationToken cancellationToken)
+        {
+            TaskOrchestrationWorkItem item = await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.MaxValue, cancellationToken);
+            Assert.IsNotNull(item);
+            HistoryEvent start = item.NewMessages.Single().Event;
+            Assert.IsInstanceOfType(start, typeof(ExecutionStartedEvent));
+            item.OrchestrationRuntimeState.AddEvent(new OrchestratorStartedEvent(-1));
+            item.OrchestrationRuntimeState.AddEvent(start);
+            return item;
+        }
+
+        static async Task CommitAsync(
+            AzureStorageOrchestrationService service,
+            TaskOrchestrationWorkItem item)
+        {
+            item.OrchestrationRuntimeState.AddEvent(new OrchestratorCompletedEvent(-1));
+            try
+            {
+                await service.CompleteTaskOrchestrationWorkItemAsync(
+                    item,
+                    item.OrchestrationRuntimeState,
+                    Array.Empty<TaskMessage>(),
+                    Array.Empty<TaskMessage>(),
+                    Array.Empty<TaskMessage>(),
+                    null,
+                    null);
+            }
+            finally
+            {
+                await service.ReleaseTaskOrchestrationWorkItemAsync(item);
+            }
         }
 
         TableClient GetInstanceTable() => new(TestHelpers.GetTestStorageAccountConnectionString(), this.settings.InstanceTableName);

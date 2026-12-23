@@ -15,10 +15,12 @@ namespace DurableTask.AzureStorage
 {
     using Azure;
 
-    class OrchestrationETags
+    class OrchestrationConcurrencyTags
     {
         internal ETag? InstanceETag { get; set; }
 
         internal ETag? HistoryETag { get; set; }
+
+        internal long? SequenceNumber { get; set; }
     }
 }

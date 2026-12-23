@@ -85,7 +85,7 @@ namespace DurableTask.AzureStorage.Tests
                 instanceId,
                 executionId: "execution-1",
                 runtimeState: CreateCompletedRuntimeState(instanceId, "execution-1", parentInstanceId: null),
-                eTags: new OrchestrationETags { InstanceETag = (await this.trackingStore.FetchInstanceStatusAsync(instanceId)).ETag });
+                eTags: new OrchestrationConcurrencyTags { InstanceETag = (await this.trackingStore.FetchInstanceStatusAsync(instanceId)).ETag });
 
             Assert.AreEqual(
                 string.Empty,
@@ -119,7 +119,7 @@ namespace DurableTask.AzureStorage.Tests
             // Passing the seeded row's ETag forces the UseInstanceTableEtag=true case down the
             // MergeEntityAsync branch; a null ETag there would insert instead of merging.
             OrchestrationInstanceStatus seeded = await this.GetRawEntityAsync(instanceId);
-            var eTags = new OrchestrationETags
+            var eTags = new OrchestrationConcurrencyTags
             {
                 InstanceETag = useInstanceTableEtag ? new ETag(seeded.ETag.ToString()) : (ETag?)null,
             };
@@ -159,7 +159,7 @@ namespace DurableTask.AzureStorage.Tests
             await this.SeedInstanceRowAsync(childInstanceId, parentInstanceId: null);
 
             OrchestrationInstanceStatus seeded = await this.GetRawEntityAsync(childInstanceId);
-            var eTags = new OrchestrationETags
+            var eTags = new OrchestrationConcurrencyTags
             {
                 InstanceETag = useInstanceTableEtag ? new ETag(seeded.ETag.ToString()) : (ETag?)null,
             };
@@ -206,7 +206,7 @@ namespace DurableTask.AzureStorage.Tests
             Assert.AreEqual("stale-parent", await this.GetRawParentInstanceIdAsync(instanceId), "Seeded row should carry the stale parent.");
 
             OrchestrationInstanceStatus seeded = await this.GetRawEntityAsync(instanceId);
-            var eTags = new OrchestrationETags
+            var eTags = new OrchestrationConcurrencyTags
             {
                 InstanceETag = useInstanceTableEtag ? new ETag(seeded.ETag.ToString()) : (ETag?)null,
             };
@@ -255,7 +255,7 @@ namespace DurableTask.AzureStorage.Tests
                 childInstanceId,
                 executionId: "execution-1",
                 runtimeState: CreateCompletedRuntimeState(childInstanceId, "execution-1", parentInstanceId),
-                eTags: new OrchestrationETags());
+                eTags: new OrchestrationConcurrencyTags());
 
             Assert.AreEqual(parentInstanceId, await this.GetRawParentInstanceIdAsync(childInstanceId));
 
@@ -278,7 +278,7 @@ namespace DurableTask.AzureStorage.Tests
                 childInstanceId,
                 executionId: "execution-1",
                 runtimeState: CreateCompletedRuntimeState(childInstanceId, "execution-1", parentInstanceId),
-                eTags: new OrchestrationETags { InstanceETag = (await this.trackingStore.FetchInstanceStatusAsync(childInstanceId)).ETag });
+                eTags: new OrchestrationConcurrencyTags { InstanceETag = (await this.trackingStore.FetchInstanceStatusAsync(childInstanceId)).ETag });
 
             Assert.AreEqual(parentInstanceId, await this.GetRawParentInstanceIdAsync(childInstanceId));
         }

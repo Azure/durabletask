@@ -140,7 +140,7 @@ namespace DurableTask.AzureStorage.Tests
             Assert.AreEqual(InstanceId, session.Instance.InstanceId);
             Assert.AreEqual(ExecutionId, session.Instance.ExecutionId);
             Assert.AreSame(history.Events[0], session.RuntimeState.ExecutionStartedEvent);
-            Assert.AreEqual(history.ETag, session.ETags.HistoryETag);
+            Assert.AreEqual(history.ETag, session.ConcurrencyTags.HistoryETag);
             Assert.AreEqual(1, session.CurrentMessageBatch.Count);
 
             // The batch must not become ready a second time.
@@ -224,21 +224,29 @@ namespace DurableTask.AzureStorage.Tests
         /// When the history is loaded but the instance ETag load fails, the retry loads the instance ETag again.
         /// The retry must not load the history again.
         /// </summary>
-        [TestMethod]
-        public async Task PrefetchRetry_HistoryAlreadyLoaded_DoesNotLoadHistoryAgain()
+        [DataTestMethod]
+        [DataRow(false, 0L, 0L)]
+        [DataRow(true, 5L, 7L)]
+        [DataRow(true, 8L, 8L)]
+        public async Task PrefetchRetry_HistoryAlreadyLoaded_DoesNotLoadHistoryAgain(
+            bool migrating,
+            long instanceSequence,
+            long expectedSequence)
         {
-            // The instance ETag is loaded after the history. Make the first instance ETag load fail.
-            this.settings.UseInstanceTableEtag = true;
-            OrchestrationHistory history = CreateHistory();
+            // 1. Fail the first instance read after history has loaded.
+            this.settings.UseInstanceTableEtag = !migrating;
+            OrchestrationHistory history = CreateHistory(migrating ? 7L : (long?)null);
             var instanceETag = new ETag("instance-etag");
             var trackingStore = new FakeTrackingStore
             {
+                IsMigrationActive = migrating,
                 OnGetHistory = attempt => Task.FromResult(history),
                 OnFetchInstanceStatus = attempt => attempt == 1
                     ? throw new SimulatedStorageException(attempt)
-                    : Task.FromResult(new InstanceStatus(new OrchestrationState(), instanceETag)),
+                    : Task.FromResult(new InstanceStatus(new OrchestrationState(), instanceETag, migrating ? instanceSequence : (long?)null)),
             };
 
+            // 2. Wait for the instance read to succeed on retry.
             using var manager = this.CreateManager(trackingStore);
             manager.AddMessageToPendingOrchestration(this.controlQueue, new[] { this.CreateMessage() }, Guid.NewGuid(), CancellationToken.None);
 
@@ -248,9 +256,11 @@ namespace DurableTask.AzureStorage.Tests
                 session = await manager.GetNextSessionAsync(entitiesOnly: false, timeout.Token);
             }
 
+            // 3. Keep the original history and the higher sequence from either table.
             Assert.IsNotNull(session);
+            Assert.AreEqual(migrating ? expectedSequence : (long?)null, session.ConcurrencyTags.SequenceNumber);
             Assert.AreEqual(2, trackingStore.InstanceStatusCalls, "The instance ETag load did not run.");
-            Assert.AreEqual<ETag?>(instanceETag, session.ETags.InstanceETag, "The session does not have the instance ETag from the retry.");
+            Assert.AreEqual<ETag?>(instanceETag, session.ConcurrencyTags.InstanceETag, "The session does not have the instance ETag from the retry.");
             Assert.AreEqual(1, trackingStore.HistoryCalls, "The retry loaded the history again.");
             Assert.AreSame(history.Events[0], session.RuntimeState.ExecutionStartedEvent);
         }
@@ -264,7 +274,7 @@ namespace DurableTask.AzureStorage.Tests
             return references.Select(reference => reference != null && reference.IsAlive).ToArray();
         }
 
-        static OrchestrationHistory CreateHistory()
+        static OrchestrationHistory CreateHistory(long? sequenceNumber = null)
         {
             var executionStarted = new ExecutionStartedEvent(-1, null)
             {
@@ -273,7 +283,12 @@ namespace DurableTask.AzureStorage.Tests
                 OrchestrationInstance = new OrchestrationInstance { InstanceId = InstanceId, ExecutionId = ExecutionId },
             };
 
-            return new OrchestrationHistory(new List<HistoryEvent> { executionStarted }, DateTime.UtcNow, new ETag("history-etag"));
+            return new OrchestrationHistory(
+                new List<HistoryEvent> { executionStarted },
+                DateTime.UtcNow,
+                new ETag("history-etag"),
+                trackingStoreContext: null,
+                sequenceNumber: sequenceNumber);
         }
 
         OrchestrationSessionManager CreateManager(FakeTrackingStore trackingStore, TimeSpan? retryDelay = null)
@@ -326,6 +341,8 @@ namespace DurableTask.AzureStorage.Tests
             // Set to true to simulate a store that does not monitor the cancellation token.
             public bool IgnoreCancellation { get; set; }
 
+            public bool IsMigrationActive { get; set; }
+
             public int HistoryCalls => Volatile.Read(ref this.historyCalls);
 
             public int InstanceStatusCalls => Volatile.Read(ref this.instanceStatusCalls);
@@ -361,13 +378,13 @@ namespace DurableTask.AzureStorage.Tests
 
             IAsyncEnumerable<string> ITrackingStore.RewindHistoryAsync(string instanceId, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-            Task ITrackingStore.UpdateStateAsync(OrchestrationRuntimeState newRuntimeState, OrchestrationRuntimeState oldRuntimeState, string instanceId, string executionId, OrchestrationETags eTags, object trackingStoreContext, CancellationToken cancellationToken) => throw new NotSupportedException();
+            Task ITrackingStore.UpdateStateAsync(OrchestrationRuntimeState newRuntimeState, OrchestrationRuntimeState oldRuntimeState, string instanceId, string executionId, OrchestrationConcurrencyTags eTags, object trackingStoreContext, CancellationToken cancellationToken) => throw new NotSupportedException();
 
             IAsyncEnumerable<OrchestrationState> ITrackingStore.GetStateAsync(string instanceId, bool allExecutions, bool fetchInput, CancellationToken cancellationToken) => throw new NotSupportedException();
 
             Task<OrchestrationState> ITrackingStore.GetStateAsync(string instanceId, string executionId, bool fetchInput, CancellationToken cancellationToken) => throw new NotSupportedException();
 
-            Task ITrackingStore.UpdateInstanceStatusForCompletedOrchestrationAsync(string instanceId, string executionId, OrchestrationRuntimeState runtimeState, OrchestrationETags eTags, CancellationToken cancellationToken) => throw new NotSupportedException();
+            Task ITrackingStore.UpdateInstanceStatusForCompletedOrchestrationAsync(string instanceId, string executionId, OrchestrationRuntimeState runtimeState, OrchestrationConcurrencyTags eTags, CancellationToken cancellationToken) => throw new NotSupportedException();
 
             IAsyncEnumerable<OrchestrationState> ITrackingStore.GetStateAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
 
