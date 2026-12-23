@@ -550,6 +550,79 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [DataTestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task TerminalRecovery_ReplaysOnlyOutsideMigrationWhenEnabled(
+            bool migrating,
+            bool missingInstance)
+        {
+            // 1. Complete an orchestration with terminal replay enabled.
+            this.settings.AllowReplayingTerminalInstances = true;
+            this.settings.UseInstanceTableEtag = false;
+            this.settings.MaxQueuePollingInterval = TimeSpan.FromMilliseconds(100);
+            QueueClient queue = this.GetModifiedQueue(0);
+            if (migrating)
+            {
+                await queue.CreateAsync();
+            }
+
+            using AzureStorageOrchestrationService service = migrating
+                ? new(this.settings, this.migrationId)
+                : new(this.settings);
+            await service.StartAsync();
+            try
+            {
+                using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+                TaskHubClient client = new(service);
+                OrchestrationInstance target = await client.CreateOrchestrationInstanceAsync("Example", "", "target", null);
+                TableClient instances = this.GetInstanceTable();
+                TableEntity pending = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+                TaskOrchestrationWorkItem item = await LockStartAsync(service, timeout.Token);
+                item.OrchestrationRuntimeState.AddEvent(new ExecutionCompletedEvent(-1, "done", OrchestrationStatus.Completed));
+                await CommitAsync(service, item);
+
+                // 2. Simulate a crash after saving history but before updating the instance.
+                if (missingInstance)
+                {
+                    await instances.DeleteEntityAsync("target", "");
+                }
+                else
+                {
+                    await instances.UpsertEntityAsync(pending, TableUpdateMode.Replace);
+                }
+
+                if (migrating)
+                {
+                    await queue.ClearMessagesAsync();
+                }
+
+                // 3. A late event repairs the row in both modes. Only ordinary workers replay it.
+                await client.RaiseEventAsync(target, "late", "input");
+                TaskOrchestrationWorkItem replay = await service.LockNextTaskOrchestrationWorkItemAsync(TimeSpan.MaxValue, timeout.Token);
+                if (replay != null)
+                {
+                    await service.ReleaseTaskOrchestrationWorkItemAsync(replay);
+                }
+
+                TableEntity repaired = (await instances.GetEntityAsync<TableEntity>("target", "")).Value;
+                Assert.AreEqual(target.ExecutionId, repaired.GetString("ExecutionId"));
+                Assert.AreEqual(nameof(OrchestrationStatus.Completed), repaired.GetString("RuntimeStatus"));
+                Assert.AreEqual(!migrating, replay != null, "Migration must skip terminal replay even when enabled.");
+                if (migrating)
+                {
+                    Assert.AreEqual(2L, repaired.GetInt64("SequenceNumber"));
+                    await AssertNotificationAsync(queue, "target", 2);
+                }
+            }
+            finally
+            {
+                await service.StopAsync();
+            }
+        }
+
         [TestMethod]
         public async Task CheckpointDuringMigration_FailedNotificationPreventsHistoryWrite()
         {

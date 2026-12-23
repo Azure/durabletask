@@ -1245,7 +1245,9 @@ namespace DurableTask.AzureStorage
                         },
                         cancellationToken);
                 }
-                if (!allowReplayingTerminalInstances)
+
+                // During migration, replay would use the instance ETag from before the repair.
+                if (!allowReplayingTerminalInstances || this.trackingStore.IsMigrationActive)
                 {
                     return $"Instance is {runtimeState.OrchestrationStatus}";
                 }
