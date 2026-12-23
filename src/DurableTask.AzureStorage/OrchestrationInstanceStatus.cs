@@ -36,6 +36,18 @@ namespace DurableTask.AzureStorage
         public DateTime? ScheduledStartTime { get; set; }
         public int Generation { get; set; }
         public string Tags { get; set; }
+
+        /// <summary>
+        /// The first write in each migration starts at 1, even if the instance ID was used before
+        /// (either before migration started, or in a prior migration).
+        /// </summary>
+        public long? SequenceNumber { get; set; }
+
+        /// <summary>
+        /// Identifies the migration that wrote this sequence number.
+        /// </summary>
+        public Guid? MigrationId { get; set; }
+
         public string PartitionKey { get; set; }
         public string RowKey { get; set; }
         public DateTimeOffset? Timestamp { get; set; }

@@ -297,7 +297,8 @@ namespace DurableTask.AzureStorage.Tests
             bool created = await this.trackingStore.SetNewExecutionAsync(
                 CreateExecutionStartedEvent(childInstanceId, "execution-1", parentInstanceId),
                 eTag: null,
-                inputPayloadOverride: null);
+                inputPayloadOverride: null,
+                sequenceNumber: 0);
 
             Assert.IsTrue(created);
             Assert.AreEqual(parentInstanceId, await this.GetRawParentInstanceIdAsync(childInstanceId));
@@ -321,7 +322,8 @@ namespace DurableTask.AzureStorage.Tests
             bool created = await this.trackingStore.SetNewExecutionAsync(
                 CreateExecutionStartedEvent(instanceId, "execution-2", parentInstanceId: null),
                 eTag: new ETag(seeded.ETag.ToString()),
-                inputPayloadOverride: null);
+                inputPayloadOverride: null,
+                sequenceNumber: 0);
 
             Assert.IsTrue(created);
             Assert.AreEqual(string.Empty, await this.GetRawParentInstanceIdAsync(instanceId));

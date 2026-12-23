@@ -27,6 +27,7 @@ namespace DurableTask.AzureStorage.Tracking
     using Azure;
     using Azure.Data.Tables;
     using DurableTask.AzureStorage.Linq;
+    using DurableTask.AzureStorage.Messaging;
     using DurableTask.AzureStorage.Monitoring;
     using DurableTask.AzureStorage.Storage;
     using DurableTask.Core;
@@ -48,6 +49,8 @@ namespace DurableTask.AzureStorage.Tracking
         const string SentinelRowKey = "sentinel";
         const string IsCheckpointCompleteProperty = "IsCheckpointComplete";
         const string CheckpointCompletedTimestampProperty = "CheckpointCompletedTimestamp";
+        const string SequenceNumberProperty = "SequenceNumber";
+        const string MigrationIdProperty = "MigrationId";
 
         // See https://docs.microsoft.com/en-us/rest/api/storageservices/understanding-the-table-service-data-model#property-types
         const int MaxTablePropertySizeInBytes = 60 * 1024; // 60KB to give buffer
@@ -72,13 +75,22 @@ namespace DurableTask.AzureStorage.Tracking
         readonly AzureStorageOrchestrationServiceStats stats;
         readonly IReadOnlyDictionary<EventType, Type> eventTypeMap;
         readonly MessageManager messageManager;
+        readonly ModifiedInstancesQueue modifiedInstancesQueue;
+        readonly Guid? migrationId;
 
         public AzureTableTrackingStore(
             AzureStorageClient azureStorageClient,
-            MessageManager messageManager)
+            MessageManager messageManager,
+            Guid? migrationId = null)
         {
             this.azureStorageClient = azureStorageClient;
             this.messageManager = messageManager;
+            this.migrationId = migrationId;
+            if (migrationId.HasValue)
+            {
+                this.modifiedInstancesQueue = new ModifiedInstancesQueue(azureStorageClient);
+            }
+
             this.settings = this.azureStorageClient.Settings;
             this.stats = this.azureStorageClient.Stats;
             this.taskHubName = settings.TaskHubName;
@@ -541,7 +553,16 @@ namespace DurableTask.AzureStorage.Tracking
                 return null;
             }
 
-            return new InstanceStatus(orchestrationState, tableEntity.ETag);
+            return new InstanceStatus(
+                orchestrationState,
+                tableEntity.ETag,
+                this.GetSequenceNumber(tableEntity.SequenceNumber, tableEntity.MigrationId));
+        }
+
+        long? GetSequenceNumber(long? sequenceNumber, Guid? migrationId)
+        {
+            // Ignore sequence numbers left by earlier migrations.
+            return this.migrationId.HasValue && this.migrationId == migrationId ? sequenceNumber : null;
         }
 #nullable disable
         Task<OrchestrationState> ConvertFromAsync(OrchestrationInstanceStatus tableEntity, CancellationToken cancellationToken)
@@ -895,6 +916,7 @@ namespace DurableTask.AzureStorage.Tracking
             ExecutionStartedEvent executionStartedEvent,
             ETag? eTag,
             string inputPayloadOverride,
+            long sequenceNumber,
             CancellationToken cancellationToken = default)
         {
             string sanitizedInstanceId = KeySanitation.EscapePartitionKey(executionStartedEvent.OrchestrationInstance.InstanceId);
@@ -913,6 +935,20 @@ namespace DurableTask.AzureStorage.Tracking
                 ["Tags"] = TagsSerializer.Serialize(executionStartedEvent.Tags),
             };
             SetParentInstanceId(entity, executionStartedEvent.ParentInstance);
+
+            if (this.migrationId.HasValue)
+            {
+                long expectedSequenceNumber = sequenceNumber + 1;
+
+                // Notify first so a crash after the table write cannot hide the new execution.
+                await this.modifiedInstancesQueue.AddInstanceAsync(
+                    executionStartedEvent.OrchestrationInstance.InstanceId,
+                    expectedSequenceNumber,
+                    cancellationToken);
+
+                entity[SequenceNumberProperty] = expectedSequenceNumber;
+                entity[MigrationIdProperty] = this.migrationId.Value;
+            }
 
             // It is possible that the queue message was small enough to be written directly to a queue message,
             // not a blob, but is too large to be written to a table property.
