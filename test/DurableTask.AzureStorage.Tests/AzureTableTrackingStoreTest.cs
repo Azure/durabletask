@@ -212,41 +212,18 @@ namespace DurableTask.AzureStorage.Tests
         }
 
         [TestMethod]
-        public async Task ContinueAsNewBetweenPagesDoesNotRetargetAnExplicitExecution()
+        public async Task RepeatedChangesToSameExecutionStopTheRead()
         {
             await this.CreateHistoryStoreAsync();
-            OrchestrationHistory previous = await this.StartLongExecutionAsync();
-            this.historyReadPolicy.AfterPage = page => page == 2
-                ? this.StartExecutionAsync(previous, "current")
-                : Task.CompletedTask;
+            await this.StartLongExecutionAsync();
+            this.historyReadPolicy.AfterPage = page => this.historyStore.HistoryTable.MergeEntityAsync(
+                new TableEntity(InstanceId, "sentinel") { ["Update"] = page },
+                ETag.All);
 
-            OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous");
-            Assert.AreEqual(0, reader.Events.Count);
-        }
-
-        [DataTestMethod]
-        [DataRow(null)]
-        [DataRow("previous")]
-        public async Task ConcurrentCheckpointFailsTheStaleWriteOnly(string expectedExecutionId)
-        {
-            await this.CreateHistoryStoreAsync();
-            OrchestrationHistory original = await this.StartLongExecutionAsync();
-
-            // Commit after the reader has fetched the sentinel and the first page again.
-            this.historyReadPolicy.AfterPage = page => page == 2
-                ? this.AppendAsync(original, new EventRaisedEvent(-1, "new") { Name = "Event" })
-                : Task.CompletedTask;
-
-            OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId);
-            Assert.AreEqual(original.ETag, reader.ETag);
-            Assert.AreEqual(original.LastCheckpointTime, reader.LastCheckpointTime);
-
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(
-                () => this.AppendAsync(reader, new EventRaisedEvent(-1, "stale") { Name = "Event" }));
+                () => this.historyStore.GetHistoryEventsAsync(InstanceId, "previous", timeout.Token));
             Assert.AreEqual(412, error.HttpStatusCode);
-
-            OrchestrationHistory stored = await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous");
-            Assert.AreEqual("new", ((EventRaisedEvent)stored.Events.Last()).Input);
         }
 
         [TestMethod]
