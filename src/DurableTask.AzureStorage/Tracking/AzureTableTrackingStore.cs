@@ -253,6 +253,7 @@ namespace DurableTask.AzureStorage.Tracking
             TableEntity before = sentinelResult.Entities.SingleOrDefault();
             int requestCount = 1 + sentinelResult.RequestCount;
             const int MaxAttempts = 3;
+
             for (int attempt = 0; attempt < MaxAttempts; attempt++)
             {
                 string executionId = expectedExecutionId ?? before?.GetString("ExecutionId");
