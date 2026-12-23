@@ -1505,6 +1505,49 @@ namespace DurableTask.AzureStorage.Tests
             }
         }
 
+        [TestMethod]
+        public async Task RewindBetweenHistoryPagesKeepsInstancePending()
+        {
+            // 1. Put ExecutionCompleted on the first page and the sentinel on the next.
+            var policy = new HistoryReadPolicy(pageSize: 5);
+            var settings = CreateRewindRaceSettings();
+            settings.StorageAccountClientProvider = policy.CreateClientProvider();
+            using var service = new AzureStorageOrchestrationService(settings);
+            await service.StartAsync();
+            try
+            {
+                await SaveRewindRaceHistoryAsync(service, "instance", failed: true);
+
+                // 2. Rewind after the worker rereads the first page with the old ETag.
+                policy.AfterPage = page => page == 2
+                    ? service.TrackingStore.RewindHistoryAsync("instance").ToListAsync().AsTask()
+                    : Task.CompletedTask;
+                await service.SendTaskOrchestrationMessageAsync(new TaskMessage
+                {
+                    OrchestrationInstance = new OrchestrationInstance { InstanceId = "instance" },
+                    Event = new EventRaisedEvent(-1, "input") { Name = "event" },
+                });
+
+                // 3. The worker must load the rewound history and leave the instance pending.
+                using var timeout = new CancellationTokenSource(StandardTimeout);
+                TaskOrchestrationWorkItem workItem = await service.LockNextTaskOrchestrationWorkItemAsync(
+                    StandardTimeout,
+                    timeout.Token);
+                InstanceStatus status = await service.TrackingStore.FetchInstanceStatusAsync("instance");
+                Assert.AreEqual(OrchestrationStatus.Pending, status.State.OrchestrationStatus);
+                Assert.IsNotNull(workItem);
+                Assert.AreEqual(OrchestrationStatus.Running, workItem.OrchestrationRuntimeState.OrchestrationStatus);
+                Assert.IsFalse(workItem.OrchestrationRuntimeState.Events.Any(
+                    e => e is TaskFailedEvent || e is ExecutionCompletedEvent));
+                Assert.IsInstanceOfType(workItem.NewMessages.Single().Event, typeof(EventRaisedEvent));
+            }
+            finally
+            {
+                await service.StopAsync(isForced: true);
+                await service.DeleteAsync();
+            }
+        }
+
         [DataTestMethod]
         [DataRow(false)]
         [DataRow(true)]

@@ -256,13 +256,23 @@ namespace DurableTask.AzureStorage.Tracking
 
             for (int attempt = 0; attempt < MaxAttempts; attempt++)
             {
-                string executionId = expectedExecutionId ?? before?.GetString("ExecutionId");
+                string sentinelExecutionId = before?.GetString(nameof(OrchestrationInstance.ExecutionId));
+                if (expectedExecutionId != null && sentinelExecutionId != null && expectedExecutionId != sentinelExecutionId)
+                {
+                    // The caller only needs the sentinel when the execution IDs differ.
+                    return new TableQueryResults<TableEntity>(new[] { before }, stopwatch.Elapsed, requestCount);
+                }
+
+                string executionId = expectedExecutionId ?? sentinelExecutionId;
                 TableQueryResults<TableEntity> results = await this
                     .GetHistoryEntitiesResponseInfoAsync(instanceId, executionId, null, cancellationToken)
                     .GetResultsAsync(cancellationToken: cancellationToken);
                 requestCount += results.RequestCount;
 
                 TableEntity after = results.Entities.LastOrDefault(e => e.RowKey == SentinelRowKey);
+
+                // A matching ETag does not guarantee that the checkpoint is complete.
+                // A read can fall between two batches of the same checkpoint.
                 if (before?.ETag == after?.ETag)
                 {
                     return new TableQueryResults<TableEntity>(results.Entities, stopwatch.Elapsed, requestCount);
@@ -1536,7 +1546,7 @@ namespace DurableTask.AzureStorage.Tracking
             string filter = $"{AzureTableQueryFilter.PartitionKeyEquals(instanceId)} and {AzureTableQueryFilter.ColumnEquals(nameof(ITableEntity.RowKey), SentinelRowKey)}";
             return this.HistoryTable.ExecuteQueryAsync<TableEntity>(
                 filter,
-                select: new[] { nameof(OrchestrationInstance.ExecutionId) },
+                select: new[] { RowKeyProperty, nameof(OrchestrationInstance.ExecutionId), CheckpointCompletedTimestampProperty },
                 cancellationToken: cancellationToken)
                 .GetResultsAsync(cancellationToken: cancellationToken);
         }

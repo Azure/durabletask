@@ -216,6 +216,31 @@ namespace DurableTask.AzureStorage.Tests
             Assert.AreEqual(0, (await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous")).Events.Count);
         }
 
+        [DataTestMethod]
+        [DataRow(1, 2)] // The first sentinel belongs to the new execution.
+        [DataRow(2, 4)] // The sentinel changes during the reread.
+        public async Task MismatchedExecutionStopsAtSentinel(int changeAfterPage, int expectedRequests)
+        {
+            // 1. Create a history that spans multiple pages.
+            await this.CreateHistoryStoreAsync();
+            OrchestrationHistory previous = await this.StartLongExecutionAsync();
+
+            // 2. Change executions while reading the old history.
+            this.historyReadPolicy.AfterPage = page => page == changeAfterPage
+                ? this.StartExecutionAsync(previous, "current")
+                : Task.CompletedTask;
+            int before = this.historyReadPolicy.ReadCount;
+            OrchestrationHistory history = await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous");
+
+            // 3. Stop at the mismatch and keep the current checkpoint details.
+            Assert.AreEqual(expectedRequests, this.historyReadPolicy.ReadCount - before);
+            Assert.AreEqual(0, history.Events.Count);
+            OrchestrationHistory current = await this.historyStore.GetHistoryEventsAsync(InstanceId, "current");
+            Assert.AreEqual(current.ETag, history.ETag);
+            Assert.AreNotEqual(DateTime.MinValue, history.LastCheckpointTime);
+            Assert.AreEqual(current.LastCheckpointTime, history.LastCheckpointTime);
+        }
+
         [TestMethod]
         public async Task RepeatedChangesToSameExecutionStopTheRead()
         {
