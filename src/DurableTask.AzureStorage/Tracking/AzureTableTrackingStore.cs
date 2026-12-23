@@ -1762,7 +1762,15 @@ namespace DurableTask.AzureStorage.Tracking
             string filter = $"{AzureTableQueryFilter.PartitionKeyEquals(instanceId)} and {AzureTableQueryFilter.ColumnEquals(nameof(ITableEntity.RowKey), SentinelRowKey)}";
             return this.HistoryTable.ExecuteQueryAsync<TableEntity>(
                 filter,
-                select: new[] { RowKeyProperty, nameof(OrchestrationInstance.ExecutionId), CheckpointCompletedTimestampProperty },
+                // A paged read can return only this row when the execution changes.
+                select: new[]
+                {
+                    RowKeyProperty,
+                    nameof(OrchestrationInstance.ExecutionId),
+                    CheckpointCompletedTimestampProperty,
+                    SequenceNumberProperty,
+                    MigrationIdProperty,
+                },
                 cancellationToken: cancellationToken)
                 .GetResultsAsync(cancellationToken: cancellationToken);
         }

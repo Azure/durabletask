@@ -241,6 +241,45 @@ namespace DurableTask.AzureStorage.Tests
             Assert.AreEqual(current.LastCheckpointTime, history.LastCheckpointTime);
         }
 
+        [DataTestMethod]
+        [DataRow(true)]
+        [DataRow(false)]
+        public async Task PagedExecutionChangeKeepsOnlyTheCurrentMigrationSequence(bool sameMigration)
+        {
+            // 1. Start reading a long execution during migration.
+            AzureStorageClient client = await this.CreateHistoryStoreAsync();
+            OrchestrationHistory previous = await this.StartLongExecutionAsync();
+            Guid migrationId = Guid.NewGuid();
+            var reader = new AzureTableTrackingStore(
+                client,
+                new MessageManager(client.Settings, client, client.Settings.TaskHubName + "-largemessages"),
+                migrationId);
+
+            // 2. Change executions after the first page and mark the new checkpoint.
+            this.historyReadPolicy.AfterPage = async page =>
+            {
+                if (page == 1)
+                {
+                    await this.StartExecutionAsync(previous, "current");
+                    await this.historyStore.HistoryTable.MergeEntityAsync(
+                        new TableEntity(InstanceId, "sentinel")
+                        {
+                            ["MigrationId"] = sameMigration ? migrationId : Guid.NewGuid(),
+                            ["SequenceNumber"] = 7L,
+                        },
+                        ETag.All);
+                }
+            };
+
+            // 3. The old execution has no events, but the checkpoint details must match.
+            OrchestrationHistory old = await reader.GetHistoryEventsAsync(InstanceId, "previous");
+            OrchestrationHistory current = await reader.GetHistoryEventsAsync(InstanceId, "current");
+            Assert.AreEqual(0, old.Events.Count);
+            Assert.AreEqual(current.ETag, old.ETag);
+            Assert.AreEqual(sameMigration ? (long?)7 : null, current.SequenceNumber);
+            Assert.AreEqual(current.SequenceNumber, old.SequenceNumber);
+        }
+
         [TestMethod]
         public async Task RepeatedChangesToSameExecutionStopTheRead()
         {
@@ -278,7 +317,7 @@ namespace DurableTask.AzureStorage.Tests
             Assert.IsNotNull(history.ETag);
         }
 
-        async Task CreateHistoryStoreAsync()
+        async Task<AzureStorageClient> CreateHistoryStoreAsync()
         {
             var settings = TestHelpers.GetTestAzureStorageOrchestrationServiceSettings(enableExtendedSessions: false);
             settings.TaskHubName = "paging" + Guid.NewGuid().ToString("N").Substring(0, 12);
@@ -287,6 +326,7 @@ namespace DurableTask.AzureStorage.Tests
             var client = new AzureStorageClient(settings);
             this.historyStore = new AzureTableTrackingStore(client, new MessageManager(settings, client, settings.TaskHubName + "-largemessages"));
             await this.historyStore.CreateAsync();
+            return client;
         }
 
         [TestCleanup]
@@ -330,7 +370,7 @@ namespace DurableTask.AzureStorage.Tests
                 state,
                 InstanceId,
                 state.OrchestrationInstance.ExecutionId,
-                new OrchestrationETags { HistoryETag = history.ETag },
+                new OrchestrationConcurrencyTags { HistoryETag = history.ETag, SequenceNumber = history.SequenceNumber },
                 history.TrackingStoreContext);
         }
     }

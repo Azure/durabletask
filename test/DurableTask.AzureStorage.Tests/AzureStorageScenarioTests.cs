@@ -3929,7 +3929,7 @@ namespace DurableTask.AzureStorage.Tests
                     new OrchestrationRuntimeState(history.Events),
                     instanceId,
                     executionId,
-                    new OrchestrationETags { HistoryETag = history.ETag },
+                    new OrchestrationConcurrencyTags { HistoryETag = history.ETag, SequenceNumber = history.SequenceNumber },
                     history.TrackingStoreContext);
             }
         }
