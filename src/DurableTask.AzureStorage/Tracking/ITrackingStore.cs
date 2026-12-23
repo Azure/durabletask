@@ -51,6 +51,11 @@ namespace DurableTask.AzureStorage.Tracking
         Task StartAsync(CancellationToken cancellationToken = default);
 
         /// <summary>
+        /// Gets a value indicating whether the tracking store is configured for live migration.
+        /// </summary>
+        bool IsMigrationActive { get; }
+
+        /// <summary>
         /// Get History Events from the Store
         /// </summary>
         /// <param name="instanceId">InstanceId for</param>
@@ -72,10 +77,10 @@ namespace DurableTask.AzureStorage.Tracking
         /// <param name="oldRuntimeState">The RuntimeState for an olderExecution</param>
         /// <param name="instanceId">InstanceId for the Orchestration Update</param>
         /// <param name="executionId">ExecutionId for the Orchestration Update</param>
-        /// <param name="eTags">The ETag value for the instance and history tables to use for safe updates</param>
+        /// <param name="eTags">The instance and history ETags and the current migration sequence.</param>
         /// <param name="trackingStoreContext">Additional context for the execution that is maintained by the tracking store.</param>
         /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
-        Task UpdateStateAsync(OrchestrationRuntimeState newRuntimeState, OrchestrationRuntimeState oldRuntimeState, string instanceId, string executionId, OrchestrationETags eTags, object trackingStoreContext, CancellationToken cancellationToken = default);
+        Task UpdateStateAsync(OrchestrationRuntimeState newRuntimeState, OrchestrationRuntimeState oldRuntimeState, string instanceId, string executionId, OrchestrationConcurrencyTags eTags, object trackingStoreContext, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Get The Orchestration State for the Latest or All Executions
@@ -111,9 +116,9 @@ namespace DurableTask.AzureStorage.Tracking
         /// <param name="instanceId">The ID of the orchestration.</param>
         /// <param name="executionId">The execution ID of the orchestration.</param>
         /// <param name="runtimeState">The runtime state of the orchestration.</param>
-        /// <param name="eTags">The history and instance ETags read before recovery. A missing instance ETag means the row did not exist.</param>
+        /// <param name="eTags">The ETags and migration sequence read before recovery. A missing instance ETag means the row did not exist.</param>
         /// <param name="cancellationToken">The token to monitor for cancellation requests. The default value is <see cref="CancellationToken.None"/>.</param>
-        Task UpdateInstanceStatusForCompletedOrchestrationAsync(string instanceId, string executionId, OrchestrationRuntimeState runtimeState, OrchestrationETags eTags, CancellationToken cancellationToken = default);
+        Task UpdateInstanceStatusForCompletedOrchestrationAsync(string instanceId, string executionId, OrchestrationRuntimeState runtimeState, OrchestrationConcurrencyTags eTags, CancellationToken cancellationToken = default);
 
         /// <summary>
         /// Get The Orchestration State for querying all orchestration instances

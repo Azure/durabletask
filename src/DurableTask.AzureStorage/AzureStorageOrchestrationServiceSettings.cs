@@ -166,6 +166,7 @@ namespace DurableTask.AzureStorage
         /// <summary>
         /// When false, when an orchestrator is in a terminal state (e.g. Completed, Failed, Terminated), events for that orchestrator are discarded.
         /// Otherwise, events for a terminal orchestrator induce a replay. This may be used to recompute the state of the orchestrator in the "Instances Table".
+        /// During live migration, the worker ignores this setting and repairs the instance row without replaying the orchestration.
         /// </summary>
         /// <remarks>
         /// Transactions across Azure Tables are not possible, so we independently update the "History table" and then the "Instances table"
