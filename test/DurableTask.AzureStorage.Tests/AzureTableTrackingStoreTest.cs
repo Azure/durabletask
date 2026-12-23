@@ -174,19 +174,22 @@ namespace DurableTask.AzureStorage.Tests
         [TestMethod]
         public async Task ActivityResultCommittedBetweenPagesSurvivesNextCheckpoint()
         {
+            // 1. Schedule an activity while rows from the old execution remain.
             await this.CreateHistoryStoreAsync();
-
-            // ContinueAsNew leaves rows from the longer execution in the table.
             OrchestrationHistory previous = await this.StartLongExecutionAsync();
             await this.StartExecutionAsync(previous, "current", new TaskScheduledEvent(0) { Name = "Activity" });
             OrchestrationHistory worker = await this.historyStore.GetHistoryEventsAsync(InstanceId, "current");
 
+            // 2. Save the activity result between pages.
             this.historyReadPolicy.AfterPage = page => page == 1
                 ? this.AppendAsync(worker, new TaskCompletedEvent(-1, 0, "result"))
                 : Task.CompletedTask;
             OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+
+            // 3. Add an external event using the history just read.
             await this.AppendAsync(reader, new EventRaisedEvent(-1, "input") { Name = "Event" });
 
+            // 4. Verify that both events were saved.
             OrchestrationHistory stored = await this.historyStore.GetHistoryEventsAsync(InstanceId, "current");
             CollectionAssert.AreEqual(
                 new[] { EventType.ExecutionStarted, EventType.TaskScheduled, EventType.TaskCompleted, EventType.EventRaised },
@@ -199,12 +202,16 @@ namespace DurableTask.AzureStorage.Tests
         [DataRow(2)] // During the read after we get the sentinel.
         public async Task ContinueAsNewBetweenPagesReturnsNewExecution(int changeAfterPage)
         {
+            // 1. Create a history that spans multiple pages.
             await this.CreateHistoryStoreAsync();
             OrchestrationHistory previous = await this.StartLongExecutionAsync();
+
+            // 2. Start a new execution between pages.
             this.historyReadPolicy.AfterPage = page => page == changeAfterPage
                 ? this.StartExecutionAsync(previous, "current")
                 : Task.CompletedTask;
 
+            // 3. Verify that only the new execution is returned.
             OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
             Assert.AreEqual(1, reader.Events.Count);
             Assert.AreEqual("current", ((ExecutionStartedEvent)reader.Events[0]).OrchestrationInstance.ExecutionId);
@@ -214,12 +221,16 @@ namespace DurableTask.AzureStorage.Tests
         [TestMethod]
         public async Task RepeatedChangesToSameExecutionStopTheRead()
         {
+            // 1. Create a history that spans multiple pages.
             await this.CreateHistoryStoreAsync();
             await this.StartLongExecutionAsync();
+
+            // 2. Update the sentinel on every read attempt.
             this.historyReadPolicy.AfterPage = page => this.historyStore.HistoryTable.MergeEntityAsync(
                 new TableEntity(InstanceId, "sentinel") { ["Update"] = page },
                 ETag.All);
 
+            // 3. Verify that the reader stops with a 412.
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(
                 () => this.historyStore.GetHistoryEventsAsync(InstanceId, "previous", timeout.Token));
@@ -229,12 +240,16 @@ namespace DurableTask.AzureStorage.Tests
         [TestMethod]
         public async Task SinglePageHistoryNeedsOneRequest()
         {
+            // 1. Create a history that fits on one page.
             await this.CreateHistoryStoreAsync();
             OrchestrationHistory empty = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
             await this.StartExecutionAsync(empty, "current");
 
+            // 2. Count requests during the history read.
             int before = this.historyReadPolicy.ReadCount;
             OrchestrationHistory history = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+
+            // 3. Check that one request returned the event and ETag.
             Assert.AreEqual(1, this.historyReadPolicy.ReadCount - before);
             Assert.AreEqual(1, history.Events.Count);
             Assert.IsNotNull(history.ETag);
