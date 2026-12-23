@@ -20,6 +20,8 @@ namespace DurableTask.AzureStorage.Tests
     using System.Threading;
     using System.Threading.Tasks;
     using Azure;
+    using Azure.Core;
+    using Azure.Core.Pipeline;
     using Azure.Data.Tables;
     using DurableTask.AzureStorage.Monitoring;
     using DurableTask.AzureStorage.Storage;
@@ -33,6 +35,10 @@ namespace DurableTask.AzureStorage.Tests
     [TestClass]
     public class AzureTableTrackingStoreTest
     {
+        const string InstanceId = "instance";
+        readonly HistoryReadPolicy historyReadPolicy = new HistoryReadPolicy();
+        AzureTableTrackingStore historyStore;
+
         [TestMethod]
         public async Task QueryStatus_WithContinuationToken_NoInputToken()
         {
@@ -163,6 +169,166 @@ namespace DurableTask.AzureStorage.Tests
             Assert.IsNotNull(writtenState);
             Assert.AreSame(startedEvent.ParentInstance, writtenState.State.ParentInstance);
             Assert.AreEqual(ParentInstanceId, writtenState.State.ParentInstance.OrchestrationInstance.InstanceId);
+        }
+
+        [TestMethod]
+        public async Task ActivityResultCommittedBetweenPagesSurvivesNextCheckpoint()
+        {
+            await this.CreateHistoryStoreAsync();
+
+            // ContinueAsNew leaves rows from the longer execution in the table.
+            OrchestrationHistory previous = await this.StartLongExecutionAsync();
+            await this.StartExecutionAsync(previous, "current", new TaskScheduledEvent(0) { Name = "Activity" });
+            OrchestrationHistory worker = await this.historyStore.GetHistoryEventsAsync(InstanceId, "current");
+
+            this.historyReadPolicy.AfterPage = page => page == 1
+                ? this.AppendAsync(worker, new TaskCompletedEvent(-1, 0, "result"))
+                : Task.CompletedTask;
+            OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+            await this.AppendAsync(reader, new EventRaisedEvent(-1, "input") { Name = "Event" });
+
+            OrchestrationHistory stored = await this.historyStore.GetHistoryEventsAsync(InstanceId, "current");
+            CollectionAssert.AreEqual(
+                new[] { EventType.ExecutionStarted, EventType.TaskScheduled, EventType.TaskCompleted, EventType.EventRaised },
+                stored.Events.Select(e => e.EventType).ToArray());
+            Assert.AreEqual("result", ((TaskCompletedEvent)stored.Events[2]).Result);
+        }
+
+        [DataTestMethod]
+        [DataRow(1)] // During the first read.
+        [DataRow(2)] // During the read after we get the sentinel.
+        public async Task ContinueAsNewBetweenPagesReturnsNewExecution(int changeAfterPage)
+        {
+            await this.CreateHistoryStoreAsync();
+            OrchestrationHistory previous = await this.StartLongExecutionAsync();
+            this.historyReadPolicy.AfterPage = page => page == changeAfterPage
+                ? this.StartExecutionAsync(previous, "current")
+                : Task.CompletedTask;
+
+            OrchestrationHistory reader = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+            Assert.AreEqual(1, reader.Events.Count);
+            Assert.AreEqual("current", ((ExecutionStartedEvent)reader.Events[0]).OrchestrationInstance.ExecutionId);
+            Assert.AreEqual(0, (await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous")).Events.Count);
+        }
+
+        [TestMethod]
+        public async Task RepeatedChangesToSameExecutionStopTheRead()
+        {
+            await this.CreateHistoryStoreAsync();
+            await this.StartLongExecutionAsync();
+            this.historyReadPolicy.AfterPage = page => this.historyStore.HistoryTable.MergeEntityAsync(
+                new TableEntity(InstanceId, "sentinel") { ["Update"] = page },
+                ETag.All);
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var error = await Assert.ThrowsExceptionAsync<DurableTaskStorageException>(
+                () => this.historyStore.GetHistoryEventsAsync(InstanceId, "previous", timeout.Token));
+            Assert.AreEqual(412, error.HttpStatusCode);
+        }
+
+        [TestMethod]
+        public async Task SinglePageHistoryNeedsOneRequest()
+        {
+            await this.CreateHistoryStoreAsync();
+            OrchestrationHistory empty = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+            await this.StartExecutionAsync(empty, "current");
+
+            int before = this.historyReadPolicy.ReadCount;
+            OrchestrationHistory history = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+            Assert.AreEqual(1, this.historyReadPolicy.ReadCount - before);
+            Assert.AreEqual(1, history.Events.Count);
+            Assert.IsNotNull(history.ETag);
+        }
+
+        async Task CreateHistoryStoreAsync()
+        {
+            var options = new TableClientOptions();
+            options.AddPolicy(this.historyReadPolicy, HttpPipelinePosition.PerCall);
+            var settings = TestHelpers.GetTestAzureStorageOrchestrationServiceSettings(enableExtendedSessions: false);
+            settings.TaskHubName = "paging" + Guid.NewGuid().ToString("N").Substring(0, 12);
+            var defaults = settings.StorageAccountClientProvider;
+            settings.StorageAccountClientProvider = new StorageAccountClientProvider(
+                defaults.Blob,
+                defaults.Queue,
+                StorageServiceClientProvider.ForTable(TestHelpers.GetTestStorageAccountConnectionString(), options));
+
+            var client = new AzureStorageClient(settings);
+            this.historyStore = new AzureTableTrackingStore(client, new MessageManager(settings, client, settings.TaskHubName + "-largemessages"));
+            await this.historyStore.CreateAsync();
+        }
+
+        [TestCleanup]
+        public Task DeleteHistoryStoreAsync() => this.historyStore?.DeleteAsync() ?? Task.CompletedTask;
+
+        async Task<OrchestrationHistory> StartLongExecutionAsync()
+        {
+            OrchestrationHistory empty = await this.historyStore.GetHistoryEventsAsync(InstanceId, expectedExecutionId: null);
+            var events = Enumerable.Range(0, 5).Select(_ => new EventRaisedEvent(-1, "input") { Name = "Event" });
+            await this.StartExecutionAsync(empty, "previous", events.ToArray());
+            return await this.historyStore.GetHistoryEventsAsync(InstanceId, "previous");
+        }
+
+        Task StartExecutionAsync(OrchestrationHistory history, string executionId, params HistoryEvent[] events)
+        {
+            var state = new OrchestrationRuntimeState();
+            state.AddEvent(new ExecutionStartedEvent(-1, null)
+            {
+                Name = "Orchestration",
+                OrchestrationInstance = new OrchestrationInstance { InstanceId = InstanceId, ExecutionId = executionId },
+            });
+            foreach (HistoryEvent e in events)
+            {
+                state.AddEvent(e);
+            }
+
+            return this.CommitAsync(history, state);
+        }
+
+        Task AppendAsync(OrchestrationHistory history, HistoryEvent newEvent)
+        {
+            var state = new OrchestrationRuntimeState(history.Events);
+            state.AddEvent(newEvent);
+            return this.CommitAsync(history, state);
+        }
+
+        Task CommitAsync(OrchestrationHistory history, OrchestrationRuntimeState state)
+        {
+            return this.historyStore.UpdateStateAsync(
+                state,
+                state,
+                InstanceId,
+                state.OrchestrationInstance.ExecutionId,
+                new OrchestrationETags { HistoryETag = history.ETag },
+                history.TrackingStoreContext);
+        }
+
+        sealed class HistoryReadPolicy : HttpPipelinePolicy
+        {
+            int pageNumber;
+
+            public int ReadCount { get; private set; }
+
+            public Func<int, Task> AfterPage { get; set; }
+
+            public override void Process(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+                => ProcessNext(message, pipeline);
+
+            public override async ValueTask ProcessAsync(HttpMessage message, ReadOnlyMemory<HttpPipelinePolicy> pipeline)
+            {
+                if (message.Request.Method == RequestMethod.Get)
+                {
+                    // Keep pages small so a few events are enough to trigger paging.
+                    message.Request.Uri.AppendQuery("$top", "4");
+                    this.ReadCount++;
+                }
+
+                await ProcessNextAsync(message, pipeline);
+
+                if (this.AfterPage != null && message.Response.Headers.Contains("x-ms-continuation-NextRowKey"))
+                {
+                    await this.AfterPage(++this.pageNumber);
+                }
+            }
         }
     }
 }
