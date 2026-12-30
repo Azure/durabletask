@@ -179,7 +179,7 @@ namespace DurableTask.AzureStorage.Storage
             Blob.ValidateBlobName(original.Name, nameof(original));
 
             BlobContainerClient expectedContainerClient = this.blobClient.GetBlobContainerClient(expectedContainerName);
-            if (!Blob.IsInContainer(original.Uri, expectedContainerClient.Uri))
+            if (!Blob.IsSdkClientInContainer(original.Uri, expectedContainerClient.Uri))
             {
                 throw new ArgumentException(
                     $"Blob URI must belong to container '{expectedContainerName}'.",
@@ -188,7 +188,7 @@ namespace DurableTask.AzureStorage.Storage
 
             BlobContainerClient sasContainerClient = this.GetBlobContainerClient(expectedContainerClient);
             BlockBlobClient sasBlobClient = sasContainerClient.GetBlockBlobClient(original.Name);
-            if (!Blob.IsInContainer(sasBlobClient.Uri, sasContainerClient.Uri))
+            if (!Blob.IsSdkClientInContainer(sasBlobClient.Uri, sasContainerClient.Uri))
             {
                 throw new ArgumentException(
                     $"Blob '{original.Name}' must resolve within container '{expectedContainerName}'.",

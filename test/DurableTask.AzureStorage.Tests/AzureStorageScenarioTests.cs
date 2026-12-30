@@ -18,6 +18,7 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Storage.Blobs.Models;
     using Azure.Storage.Queues;
     using Azure.Storage.Queues.Models;
+    using Azure.Storage.Sas;
     using DurableTask.AzureStorage.Storage;
     using DurableTask.AzureStorage.Tracking;
     using DurableTask.Core;
@@ -1407,7 +1408,10 @@ namespace DurableTask.AzureStorage.Tests
 
             const string sentinelBlobName = "sentinel.json.gz";
             byte[] sentinelBytes = Encoding.UTF8.GetBytes("sentinel-content-" + Guid.NewGuid().ToString("N"));
-            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(sentinelBytes, writable: false));
+            using (var sentinelStream = new MemoryStream(sentinelBytes, writable: false))
+            {
+                await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(sentinelStream);
+            }
 
             string taskHubName = "ConfWrite" + Guid.NewGuid().ToString("N");
             string largePayload = new string('x', 50 * 1024);
@@ -1434,7 +1438,8 @@ namespace DurableTask.AzureStorage.Tests
                             largePayload,
                             instanceId: validInstanceId);
                         OrchestrationState completed = await validClient.WaitForCompletionAsync(StandardTimeout);
-                        Assert.AreEqual(OrchestrationStatus.Completed, completed?.OrchestrationStatus);
+                        Assert.IsNotNull(completed);
+                        Assert.AreEqual(OrchestrationStatus.Completed, completed.OrchestrationStatus);
                         Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
                     }
 
@@ -1515,7 +1520,10 @@ namespace DurableTask.AzureStorage.Tests
                 compressedCanary = buffer.ToArray();
             }
 
-            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(compressedCanary, writable: false));
+            using (var canaryStream = new MemoryStream(compressedCanary, writable: false))
+            {
+                await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(canaryStream);
+            }
 
             string taskHubName = "confref" + Guid.NewGuid().ToString("N");
             string largeMessagesContainerName = $"{taskHubName}-largemessages";
@@ -1629,7 +1637,8 @@ namespace DurableTask.AzureStorage.Tests
                     largePropertyValue,
                     instanceId: "order.123");
                 OrchestrationState dottedStatus = await dottedClient.WaitForCompletionAsync(StandardTimeout);
-                Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus?.OrchestrationStatus);
+                Assert.IsNotNull(dottedStatus);
+                Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus.OrchestrationStatus);
                 Assert.AreEqual(largePropertyValue, JToken.Parse(dottedStatus.Output).Value<string>());
 
                 // Bare '..' and '.' survive KeySanitation.EscapePartitionKey unchanged and must be rejected before writing blobs.
@@ -1662,6 +1671,119 @@ namespace DurableTask.AzureStorage.Tests
             {
                 await host.StopAsync();
                 await host.service.DeleteAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task SasConnectionString_AppLeaseAndLargeMessages_StayConfinedToContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            if (!blobServiceClient.CanGenerateAccountSasUri)
+            {
+                Assert.Inconclusive("Test storage account connection string does not support account SAS generation.");
+            }
+
+            var queueServiceClient = new QueueServiceClient(connectionString);
+            var tableServiceClient = new TableServiceClient(connectionString);
+            var sasBuilder = new AccountSasBuilder(
+                AccountSasPermissions.All,
+                DateTimeOffset.UtcNow.AddMinutes(30),
+                AccountSasServices.All,
+                AccountSasResourceTypes.All);
+            string sasQuery = blobServiceClient.GenerateAccountSasUri(sasBuilder).Query.TrimStart('?');
+            string sasConnectionString =
+                $"BlobEndpoint={blobServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"QueueEndpoint={queueServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"TableEndpoint={tableServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"SharedAccessSignature={sasQuery}";
+
+            string siblingContainerName = "sibling-sas-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            string taskHubName = "ConfSas" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName.ToLowerInvariant()}-largemessages";
+            string largePayload = new string('s', 50 * 1024);
+
+            try
+            {
+                // Service initialization with UseAppLease = true constructs app-lease blobs from SAS-backed SDK clients.
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
+                    {
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(sasConnectionString);
+                        settings.TaskHubName = taskHubName;
+                        settings.UseAppLease = true;
+                    });
+                await host.StartAsync();
+                try
+                {
+                    // Normal path: SAS-authenticated orchestration with >45 KB payload completes end-to-end.
+                    TestOrchestrationClient client = await host.StartOrchestrationAsync(
+                        typeof(Orchestrations.Echo),
+                        largePayload,
+                        instanceId: "order-sas-123");
+                    OrchestrationState completed = await client.WaitForCompletionAsync(StandardTimeout);
+                    Assert.IsNotNull(completed);
+                    Assert.AreEqual(OrchestrationStatus.Completed, completed.OrchestrationStatus);
+                    Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
+
+                    // Traversal instance IDs must still be rejected under SAS authentication.
+                    var taskHubClient = new TaskHubClient(host.service);
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => taskHubClient.CreateOrchestrationInstanceAsync(
+                            typeof(Orchestrations.Echo),
+                            $"../{siblingContainerName}",
+                            largePayload));
+
+                    // MessageManager with SAS-configured client accepts query-free in-container references,
+                    // while still rejecting query-bearing external references (including SAS queries).
+                    var sasSettings = new AzureStorageOrchestrationServiceSettings
+                    {
+                        StorageAccountClientProvider = new StorageAccountClientProvider(sasConnectionString),
+                        TaskHubName = taskHubName,
+                    };
+                    var sasStorageClient = new AzureStorageClient(sasSettings);
+                    var messageManager = new MessageManager(sasSettings, sasStorageClient, largeMessagesContainerName);
+
+                    string blobName = "order-sas-123/message-sas-test.json.gz";
+                    string expectedContent = "sas-content-" + Guid.NewGuid().ToString("N");
+                    await messageManager.CompressAndUploadAsBytesAsync(Encoding.UTF8.GetBytes(expectedContent), blobName);
+
+                    string plainBlobUri = $"{blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.GetLeftPart(UriPartial.Path)}/{blobName}";
+                    Assert.IsTrue(messageManager.TryGetLargeMessageReference(plainBlobUri, out Uri resolvedUri));
+                    Assert.AreEqual(expectedContent, await messageManager.DownloadAndDecompressAsBytesAsync(resolvedUri));
+
+                    string externalSasUri = $"{plainBlobUri}?{sasQuery}";
+                    Assert.IsFalse(messageManager.TryGetLargeMessageReference(externalSasUri, out _));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(new Uri(externalSasUri)));
+
+                    string metadataQueryUri = $"{plainBlobUri}?comp=metadata";
+                    Assert.IsFalse(messageManager.TryGetLargeMessageReference(metadataQueryUri, out _));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(new Uri(metadataQueryUri)));
+
+                    // Sibling container must remain empty.
+                    List<string> siblingBlobs = new List<string>();
+                    await foreach (BlobItem item in siblingContainer.GetBlobsAsync())
+                    {
+                        siblingBlobs.Add(item.Name);
+                    }
+
+                    Assert.AreEqual(0, siblingBlobs.Count);
+                }
+                finally
+                {
+                    await host.StopAsync();
+                    await host.service.DeleteAsync();
+                }
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
             }
         }
 

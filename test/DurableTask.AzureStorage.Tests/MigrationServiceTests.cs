@@ -593,7 +593,10 @@ namespace DurableTask.AzureStorage.Tests
 
             const string sentinelBlobName = "sentinel.json.gz";
             byte[] sentinelBytes = Encoding.UTF8.GetBytes("migration-sentinel-" + Guid.NewGuid().ToString("N"));
-            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(sentinelBytes, writable: false));
+            using (MemoryStream sentinelStream = new(sentinelBytes, writable: false))
+            {
+                await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(sentinelStream);
+            }
 
             string largeMessagesContainerName = $"{this.settings.TaskHubName.ToLowerInvariant()}-largemessages";
             string largePayload = new('m', 50 * 1024);

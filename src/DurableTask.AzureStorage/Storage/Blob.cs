@@ -168,6 +168,16 @@ namespace DurableTask.AzureStorage.Storage
 
         internal static bool IsInContainer(Uri? candidate, Uri? containerUri)
         {
+            return IsInContainerCore(candidate, containerUri, allowConfiguredQuery: false);
+        }
+
+        internal static bool IsSdkClientInContainer(Uri? candidate, Uri? containerUri)
+        {
+            return IsInContainerCore(candidate, containerUri, allowConfiguredQuery: true);
+        }
+
+        static bool IsInContainerCore(Uri? candidate, Uri? containerUri, bool allowConfiguredQuery)
+        {
             if (candidate == null || containerUri == null || !candidate.IsAbsoluteUri || !containerUri.IsAbsoluteUri)
             {
                 return false;
@@ -178,12 +188,16 @@ namespace DurableTask.AzureStorage.Storage
                 return false;
             }
 
+            bool queryAllowed = allowConfiguredQuery
+                ? string.Equals(candidate.Query, containerUri.Query, StringComparison.Ordinal)
+                : candidate.Query.Length == 0;
+
             string containerPath = containerUri.AbsolutePath.TrimEnd('/') + "/";
             if (candidate.Scheme == containerUri.Scheme &&
                 string.Equals(candidate.Host, containerUri.Host, StringComparison.OrdinalIgnoreCase) &&
                 candidate.Port == containerUri.Port &&
                 candidate.UserInfo.Length == 0 &&
-                candidate.Query.Length == 0 &&
+                queryAllowed &&
                 candidate.Fragment.Length == 0 &&
                 candidate.AbsolutePath.StartsWith(containerPath, StringComparison.Ordinal) &&
                 candidate.AbsolutePath.Length > containerPath.Length)
@@ -214,7 +228,7 @@ namespace DurableTask.AzureStorage.Storage
 
             BlobContainerClient containerClient = blobServiceClient.GetBlobContainerClient(containerName);
             BlockBlobClient client = containerClient.GetBlockBlobClient(blobName);
-            if (!IsInContainer(client.Uri, containerClient.Uri))
+            if (!IsSdkClientInContainer(client.Uri, containerClient.Uri))
             {
                 throw new ArgumentException(
                     $"Blob '{blobName}' must resolve within container '{containerName}'.",
@@ -231,12 +245,15 @@ namespace DurableTask.AzureStorage.Storage
                 return false;
             }
 
+            bool queryAllowed = candidate.Query.Length == 0 ||
+                (accountUri.Query.Length > 0 && string.Equals(candidate.Query, accountUri.Query, StringComparison.Ordinal));
+
             string accountPath = accountUri.AbsolutePath.TrimEnd('/') + "/";
             return candidate.Scheme == accountUri.Scheme &&
                 string.Equals(candidate.Host, accountUri.Host, StringComparison.OrdinalIgnoreCase) &&
                 candidate.Port == accountUri.Port &&
                 candidate.UserInfo.Length == 0 &&
-                candidate.Query.Length == 0 &&
+                queryAllowed &&
                 candidate.Fragment.Length == 0 &&
                 candidate.AbsolutePath.StartsWith(accountPath, StringComparison.Ordinal) &&
                 candidate.AbsolutePath.Length > accountPath.Length;

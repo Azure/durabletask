@@ -163,7 +163,7 @@ namespace DurableTask.AzureStorage
                             Blob candidateBlob = this.blobContainer.GetBlobReference(blobName);
 
                             // SDK decoding and URI reconstruction must not change the allowed storage scope.
-                            if (IsInLargeMessageContainer(candidateBlob.Uri, containerUri))
+                            if (Blob.IsSdkClientInContainer(candidateBlob.Uri, containerUri))
                             {
                                 blobUrl = candidate;
                                 blob = candidateBlob;
@@ -326,7 +326,7 @@ namespace DurableTask.AzureStorage
         public string GetBlobUrl(string blobName)
         {
             Blob.ValidateBlobName(blobName, nameof(blobName));
-            string baseUri = this.blobContainer.GetBlobContainerUri().ToString();
+            string baseUri = this.blobContainer.GetBlobContainerUri().GetLeftPart(UriPartial.Path).TrimEnd('/');
 
             return $"{baseUri}/{EscapeBlobNamePreservingSlashes(blobName)}";
         }
