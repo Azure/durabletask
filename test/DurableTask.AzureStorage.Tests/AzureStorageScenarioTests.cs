@@ -16,6 +16,8 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Queues;
+    using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Storage;
     using DurableTask.AzureStorage.Tracking;
     using DurableTask.Core;
@@ -1391,6 +1393,275 @@ namespace DurableTask.AzureStorage.Tests
             finally
             {
                 await container.DeleteAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeMessage_TraversalInstanceId_DoesNotWriteToSiblingContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-write-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            const string sentinelBlobName = "sentinel.json.gz";
+            byte[] sentinelBytes = Encoding.UTF8.GetBytes("sentinel-content-" + Guid.NewGuid().ToString("N"));
+            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(sentinelBytes, writable: false));
+
+            string taskHubName = "ConfWrite" + Guid.NewGuid().ToString("N");
+            string largePayload = new string('x', 50 * 1024);
+
+            try
+            {
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
+                    {
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
+                        settings.TaskHubName = taskHubName;
+                    });
+                await host.StartAsync();
+                try
+                {
+                    var taskHubClient = new TaskHubClient(host.service);
+
+                    // Control: valid instance IDs (including dots and non-traversal slashes) complete end-to-end with >45 KB payloads.
+                    foreach (string validInstanceId in new[] { "order-123", "tenant/order-123", "order.123" })
+                    {
+                        TestOrchestrationClient validClient = await host.StartOrchestrationAsync(
+                            typeof(Orchestrations.Echo),
+                            largePayload,
+                            instanceId: validInstanceId);
+                        OrchestrationState completed = await validClient.WaitForCompletionAsync(StandardTimeout);
+                        Assert.AreEqual(OrchestrationStatus.Completed, completed?.OrchestrationStatus);
+                        Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
+                    }
+
+                    string[] traversalInstanceIds =
+                    {
+                        $"../{siblingContainerName}",
+                        $"nested/../../{siblingContainerName}",
+                        "..",
+                        ".",
+                        "instanceA/../instanceB",
+                        $"..\\{siblingContainerName}",
+                    };
+
+                    foreach (string traversalId in traversalInstanceIds)
+                    {
+                        await Assert.ThrowsExceptionAsync<ArgumentException>(
+                            () => taskHubClient.CreateOrchestrationInstanceAsync(
+                                typeof(Orchestrations.Echo),
+                                traversalId,
+                                largePayload),
+                            $"CreateOrchestrationInstanceAsync should reject traversal instance ID '{traversalId}'.");
+
+                        await Assert.ThrowsExceptionAsync<ArgumentException>(
+                            () => taskHubClient.RaiseEventAsync(
+                                new OrchestrationInstance { InstanceId = traversalId },
+                                "EventRaised",
+                                largePayload),
+                            $"RaiseEventAsync should reject traversal instance ID '{traversalId}'.");
+                    }
+
+                    // Verify sibling container remains completely untouched.
+                    List<string> siblingBlobs = new List<string>();
+                    await foreach (BlobItem item in siblingContainer.GetBlobsAsync())
+                    {
+                        siblingBlobs.Add(item.Name);
+                    }
+
+                    CollectionAssert.AreEqual(new[] { sentinelBlobName }, siblingBlobs);
+                    BinaryData actualSentinel = (await siblingContainer.GetBlobClient(sentinelBlobName).DownloadContentAsync()).Value.Content;
+                    CollectionAssert.AreEqual(sentinelBytes, actualSentinel.ToArray());
+                }
+                finally
+                {
+                    await host.StopAsync();
+                    await host.service.DeleteAsync();
+                }
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeMessage_TraversalBlobReference_DoesNotAccessSiblingContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-ref-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            string queueName = "sibling-queue-" + Guid.NewGuid().ToString("N");
+            QueueClient queueClient = new QueueClient(connectionString, queueName);
+            await queueClient.CreateAsync();
+
+            const string sentinelBlobName = "sentinel.json.gz";
+            string canary = "sibling-canary-" + Guid.NewGuid().ToString("N");
+            byte[] compressedCanary;
+            using (var buffer = new MemoryStream())
+            {
+                using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+                {
+                    byte[] payload = Encoding.UTF8.GetBytes(canary);
+                    await gzip.WriteAsync(payload, 0, payload.Length);
+                }
+
+                compressedCanary = buffer.ToArray();
+            }
+
+            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(compressedCanary, writable: false));
+
+            string taskHubName = "confref" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName}-largemessages";
+            var settings = new AzureStorageOrchestrationServiceSettings
+            {
+                StorageAccountClientProvider = new StorageAccountClientProvider(connectionString),
+                TaskHubName = taskHubName,
+            };
+            var storageClient = new AzureStorageClient(settings);
+            var messageManager = new MessageManager(settings, storageClient, largeMessagesContainerName);
+
+            try
+            {
+                // Control: valid large-message upload, URL resolution, download, and deletion succeed inside the task hub container.
+                string validBlobName = "tenant/order.123/message-valid.json.gz";
+                string controlPayload = "control-payload-" + Guid.NewGuid().ToString("N");
+                await messageManager.CompressAndUploadAsBytesAsync(Encoding.UTF8.GetBytes(controlPayload), validBlobName);
+                Assert.AreEqual(controlPayload, await messageManager.DownloadAndDecompressAsBytesAsync(validBlobName));
+
+                string validBlobUrl = messageManager.GetBlobUrl(validBlobName);
+                Assert.IsTrue(messageManager.TryGetLargeMessageReference(validBlobUrl, out Uri resolvedUri));
+                Assert.AreEqual(controlPayload, await messageManager.DownloadAndDecompressAsBytesAsync(resolvedUri));
+                Assert.IsTrue(await messageManager.DeleteBlobAsync(validBlobName));
+
+                // Poisoned queue message referencing sibling container via CompressedBlobName must be rejected.
+                string siblingTraversalName = $"../{siblingContainerName}/{sentinelBlobName}";
+                string poisonedEnvelope = JsonConvert.SerializeObject(new MessageData { CompressedBlobName = siblingTraversalName });
+                await queueClient.SendMessageAsync(poisonedEnvelope);
+                QueueMessage receivedMessage = (await queueClient.ReceiveMessageAsync()).Value;
+                Assert.IsNotNull(receivedMessage);
+
+                await Assert.ThrowsExceptionAsync<ArgumentException>(
+                    () => messageManager.DeserializeQueueMessageAsync(receivedMessage, queueName));
+
+                string[] traversalBlobNames =
+                {
+                    siblingTraversalName,
+                    $"nested/../../{siblingContainerName}/{sentinelBlobName}",
+                    $"..\\{siblingContainerName}\\{sentinelBlobName}",
+                    "instanceA/../instanceB/sentinel.json.gz",
+                    "..",
+                    ".",
+                };
+
+                byte[] overwriteBytes = Encoding.UTF8.GetBytes("overwritten");
+                foreach (string traversalName in traversalBlobNames)
+                {
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DeleteBlobAsync(traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.CompressAndUploadAsBytesAsync(overwriteBytes, traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.UploadToBlobAsync(overwriteBytes, overwriteBytes.Length, traversalName));
+                    Assert.ThrowsException<ArgumentException>(
+                        () => messageManager.GetBlobUrl(traversalName));
+                }
+
+                // Direct Blob(BlobServiceClient, Uri) traversal URIs (literal and percent-encoded) must also be rejected.
+                string largeMessagesBaseUri = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.AbsoluteUri;
+                string[] traversalUris =
+                {
+                    $"{largeMessagesBaseUri}/../{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e/{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e%2f{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e%5c{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/valid.json.gz?comp=metadata",
+                };
+
+                foreach (string rawUri in traversalUris)
+                {
+                    Assert.ThrowsException<ArgumentException>(
+                        () => storageClient.GetBlobReference(new Uri(rawUri)));
+                }
+
+                // Verify the sibling sentinel blob still exists and was never modified or deleted.
+                BlobClient sentinelClient = siblingContainer.GetBlobClient(sentinelBlobName);
+                Assert.IsTrue((await sentinelClient.ExistsAsync()).Value);
+                BinaryData remainingBytes = (await sentinelClient.DownloadContentAsync()).Value.Content;
+                CollectionAssert.AreEqual(compressedCanary, remainingBytes.ToArray());
+            }
+            finally
+            {
+                await queueClient.DeleteIfExistsAsync();
+                await blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).DeleteIfExistsAsync();
+                await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeHistoryProperty_DotDotInstanceId_DoesNotEscapeLargeMessageContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            string taskHubName = "ConfHist" + Guid.NewGuid().ToString("N");
+            string largePropertyValue = new string('h', 70 * 1024);
+
+            using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                enableExtendedSessions: false,
+                modifySettingsAction: settings =>
+                {
+                    settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
+                    settings.TaskHubName = taskHubName;
+                });
+            await host.StartAsync();
+            try
+            {
+                // Control: instance IDs containing dots (but not bare '.' or '..' segments) persist large history properties cleanly.
+                TestOrchestrationClient dottedClient = await host.StartOrchestrationAsync(
+                    typeof(Orchestrations.Echo),
+                    largePropertyValue,
+                    instanceId: "order.123");
+                OrchestrationState dottedStatus = await dottedClient.WaitForCompletionAsync(StandardTimeout);
+                Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus?.OrchestrationStatus);
+                Assert.AreEqual(largePropertyValue, JToken.Parse(dottedStatus.Output).Value<string>());
+
+                // Bare '..' and '.' survive KeySanitation.EscapePartitionKey unchanged and must be rejected before writing blobs.
+                foreach (string dotInstanceId in new[] { "..", "." })
+                {
+                    ExecutionStartedEvent largeStart = new ExecutionStartedEvent(-1, largePropertyValue)
+                    {
+                        Name = nameof(Orchestrations.Echo),
+                        OrchestrationInstance = new OrchestrationInstance
+                        {
+                            InstanceId = dotInstanceId,
+                            ExecutionId = Guid.NewGuid().ToString("N"),
+                        },
+                    };
+
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => host.service.TrackingStore.SetNewExecutionAsync(
+                            largeStart,
+                            eTag: null,
+                            inputPayloadOverride: null,
+                            sequenceNumber: 0));
+
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => host.service.TrackingStore.UpdateStatusForTerminationAsync(
+                            dotInstanceId,
+                            new ExecutionTerminatedEvent(-1, largePropertyValue)));
+                }
+            }
+            finally
+            {
+                await host.StopAsync();
+                await host.service.DeleteAsync();
             }
         }
 

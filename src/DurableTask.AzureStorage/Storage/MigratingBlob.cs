@@ -27,7 +27,7 @@ namespace DurableTask.AzureStorage.Storage
         BlockBlobClient? cachedClient;
 
         protected override BlockBlobClient Client => Volatile.Read(ref this.cachedClient)
-            ?? LazyInitializer.EnsureInitialized(ref this.cachedClient, () => this.azureStorageClient.GetBlockBlobClient(base.Client))!;
+            ?? LazyInitializer.EnsureInitialized(ref this.cachedClient, () => this.azureStorageClient.GetBlockBlobClient(base.Client, this.ContainerName))!;
 
         public MigratingBlob(
             MigratingAzureStorageClient azureStorageClient,

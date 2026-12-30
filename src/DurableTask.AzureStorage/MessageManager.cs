@@ -155,14 +155,25 @@ namespace DurableTask.AzureStorage
                 Uri containerUri = this.blobContainer.GetBlobContainerUri();
                 if (IsInLargeMessageContainer(candidate, containerUri))
                 {
-                    Blob candidateBlob = this.blobContainer.GetBlobReference(new BlobUriBuilder(candidate).BlobName);
-
-                    // SDK decoding and URI reconstruction must not change the allowed storage scope.
-                    if (IsInLargeMessageContainer(candidateBlob.Uri, containerUri))
+                    string blobName = new BlobUriBuilder(candidate).BlobName;
+                    if (!Blob.HasTraversalSegment(blobName))
                     {
-                        blobUrl = candidate;
-                        blob = candidateBlob;
-                        return true;
+                        try
+                        {
+                            Blob candidateBlob = this.blobContainer.GetBlobReference(blobName);
+
+                            // SDK decoding and URI reconstruction must not change the allowed storage scope.
+                            if (IsInLargeMessageContainer(candidateBlob.Uri, containerUri))
+                            {
+                                blobUrl = candidate;
+                                blob = candidateBlob;
+                                return true;
+                            }
+                        }
+                        catch (ArgumentException)
+                        {
+                            // Treat references that fail container confinement as out of scope.
+                        }
                     }
                 }
             }
@@ -174,22 +185,7 @@ namespace DurableTask.AzureStorage
 
         private static bool IsInLargeMessageContainer(Uri candidate, Uri containerUri)
         {
-            string containerPath = containerUri.AbsolutePath.TrimEnd('/') + "/";
-            if (candidate.Scheme == containerUri.Scheme &&
-                string.Equals(candidate.Host, containerUri.Host, StringComparison.OrdinalIgnoreCase) &&
-                candidate.Port == containerUri.Port &&
-                candidate.UserInfo.Length == 0 &&
-                candidate.Query.Length == 0 &&
-                candidate.Fragment.Length == 0 &&
-                candidate.AbsolutePath.StartsWith(containerPath, StringComparison.Ordinal) &&
-                candidate.AbsolutePath.Length > containerPath.Length)
-            {
-                var blobUri = new BlobUriBuilder(candidate);
-                var container = new BlobUriBuilder(containerUri);
-                return blobUri.BlobContainerName == container.BlobContainerName && !string.IsNullOrEmpty(blobUri.BlobName);
-            }
-
-            return false;
+            return Blob.IsInContainer(candidate, containerUri);
         }
 
         public async Task<MessageData> DeserializeQueueMessageAsync(QueueMessage queueMessage, string queueName, CancellationToken cancellationToken = default)
@@ -259,6 +255,7 @@ namespace DurableTask.AzureStorage
 
         public async Task CompressAndUploadAsBytesAsync(byte[] payloadBuffer, string blobName, CancellationToken cancellationToken = default)
         {
+            Blob.ValidateBlobName(blobName, nameof(blobName));
             await this.EnsureContainerAsync(cancellationToken);
 
             Blob blob = this.blobContainer.GetBlobReference(blobName);
@@ -281,6 +278,7 @@ namespace DurableTask.AzureStorage
 
         public async Task<string> DownloadAndDecompressAsBytesAsync(string blobName, CancellationToken cancellationToken = default)
         {
+            Blob.ValidateBlobName(blobName, nameof(blobName));
             await this.EnsureContainerAsync(cancellationToken);
 
             Blob blob = this.blobContainer.GetBlobReference(blobName);
@@ -299,6 +297,7 @@ namespace DurableTask.AzureStorage
 
         public Task<bool> DeleteBlobAsync(string blobName, CancellationToken cancellationToken = default)
         {
+            Blob.ValidateBlobName(blobName, nameof(blobName));
             Blob blob = this.blobContainer.GetBlobReference(blobName);
             return blob.DeleteIfExistsAsync(cancellationToken);
         }
@@ -326,6 +325,7 @@ namespace DurableTask.AzureStorage
 
         public string GetBlobUrl(string blobName)
         {
+            Blob.ValidateBlobName(blobName, nameof(blobName));
             string baseUri = this.blobContainer.GetBlobContainerUri().ToString();
 
             return $"{baseUri}/{EscapeBlobNamePreservingSlashes(blobName)}";
@@ -345,6 +345,7 @@ namespace DurableTask.AzureStorage
 
         public async Task UploadToBlobAsync(byte[] data, int dataByteCount, string blobName, CancellationToken cancellationToken = default)
         {
+            Blob.ValidateBlobName(blobName, nameof(blobName));
             await this.EnsureContainerAsync(cancellationToken);
 
             Blob blob = this.blobContainer.GetBlobReference(blobName);
@@ -357,7 +358,9 @@ namespace DurableTask.AzureStorage
             string eventType = message.TaskMessage.Event.EventType.ToString();
             string activityId = message.ActivityId.ToString("N");
 
-            return $"{instanceId}/message-{activityId}-{eventType}.json.gz";
+            string blobName = $"{instanceId}/message-{activityId}-{eventType}.json.gz";
+            Blob.ValidateBlobName(blobName, nameof(message));
+            return blobName;
         }
 
         public async Task<int> DeleteLargeMessageBlobs(string sanitizedInstanceId, CancellationToken cancellationToken = default)

@@ -1574,7 +1574,9 @@ namespace DurableTask.AzureStorage.Tracking
             // randomize the blob name to prevent accidental races in split-brain situations (#890)
             uint random = (uint)(new Random()).Next();
 
-            return $"{sanitizedInstanceId}/history-{sequenceNumber}-{eventType}-{random:X8}-{property}.json.gz";
+            string blobName = $"{sanitizedInstanceId}/history-{sequenceNumber}-{eventType}-{random:X8}-{property}.json.gz";
+            Blob.ValidateBlobName(blobName, nameof(entity));
+            return blobName;
         }
 
         Task<TableQueryResults<TableEntity>> GetHistorySentinelAsync(string instanceId, CancellationToken cancellationToken)

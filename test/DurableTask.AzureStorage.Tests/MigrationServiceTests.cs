@@ -14,10 +14,16 @@
 namespace DurableTask.AzureStorage.Tests
 {
     using System;
+    using System.Collections.Generic;
+    using System.IO;
     using System.Linq;
+    using System.Text;
     using System.Threading;
     using System.Threading.Tasks;
     using Azure.Data.Tables;
+    using Azure.Storage.Blobs;
+    using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Blobs.Specialized;
     using Azure.Storage.Queues;
     using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Messaging;
@@ -574,6 +580,92 @@ namespace DurableTask.AzureStorage.Tests
             await TestHelpers.BeginMigrationDrainAsync(this.settings, this.migrationId);
             await TestHelpers.WaitFor(() => service.IsMigrationEnding, TimeSpan.FromSeconds(15));
             await Assert.ThrowsExceptionAsync<OrchestrationServiceUnavailableException>(() => service.GetOrchestrationStateAsync("instance", true));
+        }
+
+        [TestMethod]
+        public async Task Migration_TraversalInstanceId_DoesNotWriteOrMintSiblingContainerSas()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            BlobServiceClient blobServiceClient = new(connectionString);
+            string siblingContainerName = "sibling-mig-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            const string sentinelBlobName = "sentinel.json.gz";
+            byte[] sentinelBytes = Encoding.UTF8.GetBytes("migration-sentinel-" + Guid.NewGuid().ToString("N"));
+            await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(new MemoryStream(sentinelBytes, writable: false));
+
+            string largeMessagesContainerName = $"{this.settings.TaskHubName.ToLowerInvariant()}-largemessages";
+            string largePayload = new('m', 50 * 1024);
+
+            try
+            {
+                await this.GetModifiedQueue(0).CreateAsync();
+                using AzureStorageOrchestrationService service = new(this.settings, this.migrationId);
+                await service.CreateIfNotExistsAsync();
+                TaskHubClient client = new(service);
+
+                // Control: a legitimate large message writes inside the task hub's large-message container under migration SAS.
+                OrchestrationInstance created = await client.CreateOrchestrationInstanceAsync("Example", "", "tenant/order-123", largePayload);
+                await client.RaiseEventAsync(created, "EventRaised", largePayload);
+
+                // Traversal instance IDs must fail before writing to the sibling container or minting a sibling SAS.
+                string[] traversalIds =
+                {
+                    $"../{siblingContainerName}",
+                    $"nested/../../{siblingContainerName}",
+                    "..",
+                    $"..\\{siblingContainerName}",
+                };
+
+                foreach (string traversalId in traversalIds)
+                {
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => client.CreateOrchestrationInstanceAsync("Example", "", traversalId, largePayload));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => client.RaiseEventAsync(new OrchestrationInstance { InstanceId = traversalId }, "EventRaised", largePayload));
+                }
+
+                // Direct MigratingAzureStorageClient checks: traversal names, encoded URIs, and already-escaped BlockBlobClients must be rejected without caching a sibling SAS.
+                MigratingAzureStorageClient migratingClient = new(this.settings, this.migrationId);
+                await migratingClient.InitializeMigrationAsync();
+                try
+                {
+                    Assert.ThrowsException<ArgumentException>(
+                        () => migratingClient.GetBlobContainerReference(largeMessagesContainerName).GetBlobReference($"../{siblingContainerName}/{sentinelBlobName}"));
+
+                    string largeMessagesBaseUri = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.AbsoluteUri;
+                    Assert.ThrowsException<ArgumentException>(
+                        () => migratingClient.GetBlobReference(new Uri($"{largeMessagesBaseUri}/%2e%2e%2f{siblingContainerName}/{sentinelBlobName}")));
+
+                    BlockBlobClient escapedClient = blobServiceClient
+                        .GetBlobContainerClient(largeMessagesContainerName)
+                        .GetBlockBlobClient($"../{siblingContainerName}/{sentinelBlobName}");
+                    Assert.ThrowsException<ArgumentException>(
+                        () => migratingClient.GetBlockBlobClient(escapedClient, largeMessagesContainerName));
+
+                    Assert.IsFalse(migratingClient.HasCachedBlobContainerSas(siblingContainerName));
+                }
+                finally
+                {
+                    await migratingClient.StopMigrationTokenRefreshAsync();
+                }
+
+                // Verify the sibling container still has only the original sentinel blob.
+                List<string> siblingBlobs = new();
+                await foreach (BlobItem item in siblingContainer.GetBlobsAsync())
+                {
+                    siblingBlobs.Add(item.Name);
+                }
+
+                CollectionAssert.AreEqual(new[] { sentinelBlobName }, siblingBlobs);
+                BinaryData actualSentinel = (await siblingContainer.GetBlobClient(sentinelBlobName).DownloadContentAsync()).Value.Content;
+                CollectionAssert.AreEqual(sentinelBytes, actualSentinel.ToArray());
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
+            }
         }
     }
 }
