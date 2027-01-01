@@ -1695,6 +1695,37 @@ namespace DurableTask.AzureStorage.Tests
                             $"Expected offloaded history blobs for instance '{instanceId}' under prefix '{expectedPrefix}'.");
                     }
 
+                    // Purge isolation: purging '.' must not delete '..' or '^4' blobs, and purging '^4' must not delete '..' blobs.
+                    BlobContainerClient largeMessagesContainer = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName);
+                    string caretMessageBlobName = "^4/message-isolation-test.json.gz";
+                    using (var msgStream = new MemoryStream(Encoding.UTF8.GetBytes("caret-msg"), writable: false))
+                    {
+                        await largeMessagesContainer.GetBlobClient(caretMessageBlobName).UploadAsync(msgStream);
+                    }
+
+                    await host.service.PurgeInstanceHistoryAsync(".");
+                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4/history-"), "Purging '.' should delete '^4/history-' blobs.");
+                    Assert.IsTrue(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '.' must not delete '..' history blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '.' must not delete '^4' message blobs.");
+
+                    await host.service.PurgeInstanceHistoryAsync("^4");
+                    Assert.IsFalse((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '^4' should delete '^4/message-' blobs.");
+                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^^4/history-"), "Purging '^4' should delete '^^4/history-' blobs.");
+                    Assert.IsTrue(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '^4' must not delete '..' history blobs.");
+
+                    await host.service.PurgeInstanceHistoryAsync("..");
+                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '..' should delete '^4^4/history-' blobs.");
+
+                    static async Task<bool> HasAnyBlobWithPrefixAsync(BlobContainerClient container, string prefix)
+                    {
+                        await foreach (BlobItem _ in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, CancellationToken.None))
+                        {
+                            return true;
+                        }
+
+                        return false;
+                    }
+
                     // Upgrade compatibility: history rows persisted by a previous version with in-container './history-...'
                     // references must still replay cleanly after upgrade, while out-of-container '../...' references fail.
                     string legacyExecutionId = Guid.NewGuid().ToString("N");

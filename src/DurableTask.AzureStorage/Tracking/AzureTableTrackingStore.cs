@@ -821,11 +821,20 @@ namespace DurableTask.AzureStorage.Tracking
             {
                 Task.Run(async () =>
                 {
-                    int storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId, cancellationToken);
+                    int storageOperations;
                     string safeHistoryPrefix = GetSafeHistoryBlobPrefix(orchestrationInstanceStatus.PartitionKey);
-                    if (!string.Equals(safeHistoryPrefix, sanitizedInstanceId, StringComparison.Ordinal))
+                    if (string.Equals(safeHistoryPrefix, sanitizedInstanceId, StringComparison.Ordinal))
                     {
-                        storageOperations += await this.messageManager.DeleteLargeMessageBlobs(safeHistoryPrefix, cancellationToken);
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId, cancellationToken);
+                    }
+                    else if (orchestrationInstanceStatus.PartitionKey == "." || orchestrationInstanceStatus.PartitionKey == "..")
+                    {
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(safeHistoryPrefix + "/history-", cancellationToken);
+                    }
+                    else
+                    {
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId + "/message-", cancellationToken);
+                        storageOperations += await this.messageManager.DeleteLargeMessageBlobs(safeHistoryPrefix + "/history-", cancellationToken);
                     }
 
                     Interlocked.Add(ref storageRequests, storageOperations);
