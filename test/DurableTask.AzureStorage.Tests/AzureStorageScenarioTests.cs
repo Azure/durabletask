@@ -16,6 +16,9 @@ namespace DurableTask.AzureStorage.Tests
     using Azure.Data.Tables;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Queues;
+    using Azure.Storage.Queues.Models;
+    using Azure.Storage.Sas;
     using DurableTask.AzureStorage.Storage;
     using DurableTask.AzureStorage.Tracking;
     using DurableTask.Core;
@@ -1391,6 +1394,564 @@ namespace DurableTask.AzureStorage.Tests
             finally
             {
                 await container.DeleteAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeMessage_TraversalInstanceId_DoesNotWriteToSiblingContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-write-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            const string sentinelBlobName = "sentinel.json.gz";
+            byte[] sentinelBytes = Encoding.UTF8.GetBytes("sentinel-content-" + Guid.NewGuid().ToString("N"));
+            using (var sentinelStream = new MemoryStream(sentinelBytes, writable: false))
+            {
+                await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(sentinelStream);
+            }
+
+            string taskHubName = "ConfWrite" + Guid.NewGuid().ToString("N");
+            string largePayload = new string('x', 50 * 1024);
+
+            try
+            {
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
+                    {
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
+                        settings.TaskHubName = taskHubName;
+                    });
+                try
+                {
+                    await host.StartAsync();
+                    var taskHubClient = new TaskHubClient(host.service);
+
+                    // Control: valid instance IDs (including dots and non-traversal slashes) complete end-to-end with >45 KB payloads.
+                    foreach (string validInstanceId in new[] { "order-123", "tenant/order-123", "order.123" })
+                    {
+                        TestOrchestrationClient validClient = await host.StartOrchestrationAsync(
+                            typeof(Orchestrations.Echo),
+                            largePayload,
+                            instanceId: validInstanceId);
+                        OrchestrationState completed = await validClient.WaitForCompletionAsync(StandardTimeout);
+                        Assert.IsNotNull(completed);
+                        Assert.AreEqual(OrchestrationStatus.Completed, completed.OrchestrationStatus);
+                        Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
+                    }
+
+                    string[] traversalInstanceIds =
+                    {
+                        $"../{siblingContainerName}",
+                        $"nested/../../{siblingContainerName}",
+                        "..",
+                        ".",
+                        "instanceA/../instanceB",
+                        $"..\\{siblingContainerName}",
+                    };
+
+                    foreach (string traversalId in traversalInstanceIds)
+                    {
+                        await Assert.ThrowsExceptionAsync<ArgumentException>(
+                            () => taskHubClient.CreateOrchestrationInstanceAsync(
+                                typeof(Orchestrations.Echo),
+                                traversalId,
+                                largePayload),
+                            $"CreateOrchestrationInstanceAsync should reject traversal instance ID '{traversalId}'.");
+
+                        await Assert.ThrowsExceptionAsync<ArgumentException>(
+                            () => taskHubClient.RaiseEventAsync(
+                                new OrchestrationInstance { InstanceId = traversalId },
+                                "EventRaised",
+                                largePayload),
+                            $"RaiseEventAsync should reject traversal instance ID '{traversalId}'.");
+                    }
+
+                    // Verify sibling container remains completely untouched.
+                    List<string> siblingBlobs = new List<string>();
+                    await foreach (BlobItem item in siblingContainer.GetBlobsAsync())
+                    {
+                        siblingBlobs.Add(item.Name);
+                    }
+
+                    CollectionAssert.AreEqual(new[] { sentinelBlobName }, siblingBlobs);
+                    BinaryData actualSentinel = (await siblingContainer.GetBlobClient(sentinelBlobName).DownloadContentAsync()).Value.Content;
+                    CollectionAssert.AreEqual(sentinelBytes, actualSentinel.ToArray());
+                }
+                finally
+                {
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
+                }
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeMessage_TraversalBlobReference_DoesNotAccessSiblingContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-ref-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            string queueName = "sibling-queue-" + Guid.NewGuid().ToString("N");
+            QueueClient queueClient = new QueueClient(connectionString, queueName);
+            await queueClient.CreateAsync();
+
+            const string sentinelBlobName = "sentinel.json.gz";
+            string canary = "sibling-canary-" + Guid.NewGuid().ToString("N");
+            byte[] compressedCanary;
+            using (var buffer = new MemoryStream())
+            {
+                using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+                {
+                    byte[] payload = Encoding.UTF8.GetBytes(canary);
+                    await gzip.WriteAsync(payload, 0, payload.Length);
+                }
+
+                compressedCanary = buffer.ToArray();
+            }
+
+            using (var canaryStream = new MemoryStream(compressedCanary, writable: false))
+            {
+                await siblingContainer.GetBlobClient(sentinelBlobName).UploadAsync(canaryStream);
+            }
+
+            string taskHubName = "confref" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName}-largemessages";
+            var settings = new AzureStorageOrchestrationServiceSettings
+            {
+                StorageAccountClientProvider = new StorageAccountClientProvider(connectionString),
+                TaskHubName = taskHubName,
+            };
+            var storageClient = new AzureStorageClient(settings);
+            var messageManager = new MessageManager(settings, storageClient, largeMessagesContainerName);
+
+            try
+            {
+                // Control: valid large-message upload, URL resolution, download, and deletion succeed inside the task hub container.
+                string validBlobName = "tenant/order.123/message-valid.json.gz";
+                string controlPayload = "control-payload-" + Guid.NewGuid().ToString("N");
+                await messageManager.CompressAndUploadAsBytesAsync(Encoding.UTF8.GetBytes(controlPayload), validBlobName);
+                Assert.AreEqual(controlPayload, await messageManager.DownloadAndDecompressAsBytesAsync(validBlobName));
+
+                string validBlobUrl = messageManager.GetBlobUrl(validBlobName);
+                Assert.IsTrue(messageManager.TryGetLargeMessageReference(validBlobUrl, out Uri resolvedUri));
+                Assert.AreEqual(controlPayload, await messageManager.DownloadAndDecompressAsBytesAsync(resolvedUri));
+                Assert.IsTrue(await messageManager.DeleteBlobAsync(validBlobName));
+
+                // Poisoned queue message referencing sibling container via CompressedBlobName must be rejected.
+                string siblingTraversalName = $"../{siblingContainerName}/{sentinelBlobName}";
+                string poisonedEnvelope = JsonConvert.SerializeObject(new MessageData { CompressedBlobName = siblingTraversalName });
+                await queueClient.SendMessageAsync(poisonedEnvelope);
+                QueueMessage receivedMessage = (await queueClient.ReceiveMessageAsync()).Value;
+                Assert.IsNotNull(receivedMessage);
+
+                await Assert.ThrowsExceptionAsync<ArgumentException>(
+                    () => messageManager.DeserializeQueueMessageAsync(receivedMessage, queueName));
+
+                string[] traversalBlobNames =
+                {
+                    siblingTraversalName,
+                    $"nested/../../{siblingContainerName}/{sentinelBlobName}",
+                    $"..\\{siblingContainerName}\\{sentinelBlobName}",
+                    "instanceA/../instanceB/sentinel.json.gz",
+                    "..",
+                    ".",
+                };
+
+                byte[] overwriteBytes = Encoding.UTF8.GetBytes("overwritten");
+                foreach (string traversalName in traversalBlobNames)
+                {
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DeleteBlobAsync(traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.CompressAndUploadAsBytesAsync(overwriteBytes, traversalName));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.UploadToBlobAsync(overwriteBytes, overwriteBytes.Length, traversalName));
+                    Assert.ThrowsException<ArgumentException>(
+                        () => messageManager.GetBlobUrl(traversalName));
+                }
+
+                // Direct Blob(BlobServiceClient, Uri) traversal URIs (literal and percent-encoded) must also be rejected.
+                string largeMessagesBaseUri = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.AbsoluteUri;
+                string[] traversalUris =
+                {
+                    $"{largeMessagesBaseUri}/../{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e/{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e%2f{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/%2e%2e%5c{siblingContainerName}/{sentinelBlobName}",
+                    $"{largeMessagesBaseUri}/valid.json.gz?comp=metadata",
+                };
+
+                foreach (string rawUri in traversalUris)
+                {
+                    Assert.ThrowsException<ArgumentException>(
+                        () => storageClient.GetBlobReference(new Uri(rawUri)));
+                }
+
+                // Verify the sibling sentinel blob still exists and was never modified or deleted.
+                BlobClient sentinelClient = siblingContainer.GetBlobClient(sentinelBlobName);
+                Assert.IsTrue((await sentinelClient.ExistsAsync()).Value);
+                BinaryData remainingBytes = (await sentinelClient.DownloadContentAsync()).Value.Content;
+                CollectionAssert.AreEqual(compressedCanary, remainingBytes.ToArray());
+            }
+            finally
+            {
+                await queueClient.DeleteIfExistsAsync();
+                await blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).DeleteIfExistsAsync();
+                await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task LargeHistoryProperty_DotDotInstanceId_DoesNotEscapeLargeMessageContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-hist-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            string taskHubName = "ConfHist" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName.ToLowerInvariant()}-largemessages";
+            string largePropertyValue = new string('h', 70 * 1024);
+
+            try
+            {
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
+                    {
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
+                        settings.TaskHubName = taskHubName;
+                    });
+                try
+                {
+                    await host.StartAsync();
+
+                    // Control: instance IDs containing dots (but not bare '.' or '..') persist large history properties cleanly.
+                    TestOrchestrationClient dottedClient = await host.StartOrchestrationAsync(
+                        typeof(Orchestrations.Echo),
+                        largePropertyValue,
+                        instanceId: "order.123");
+                    OrchestrationState dottedStatus = await dottedClient.WaitForCompletionAsync(StandardTimeout);
+                    Assert.IsNotNull(dottedStatus);
+                    Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus.OrchestrationStatus);
+                    Assert.AreEqual(largePropertyValue, JToken.Parse(dottedStatus.Output).Value<string>());
+
+                    // Accepted inline starts with bare '.' or '..' must offload large history properties using
+                    // collision-free, container-confined prefixes ('^4' / '^4^4') without getting stuck on checkpoint retries.
+                    (string instanceId, string expectedPrefix)[] inlineCases =
+                    {
+                        (".", "^4/"),
+                        ("..", "^4^4/"),
+                        ("^4", "^^4/"),
+                    };
+                    List<TestInstance<string>> inlineInstances = await host.StartInlineOrchestrations<string, string>(
+                        count: inlineCases.Length,
+                        instanceIdGenerator: i => inlineCases[i].instanceId,
+                        inputGenerator: _ => "inline-start",
+                        orchestrationName: "LargeOutputInline",
+                        version: string.Empty,
+                        implementation: (ctx, input) => Task.FromResult(largePropertyValue));
+
+                    for (int i = 0; i < inlineCases.Length; i++)
+                    {
+                        (string instanceId, string expectedPrefix) = inlineCases[i];
+                        OrchestrationState status = await inlineInstances[i].WaitForCompletion(StandardTimeout);
+                        Assert.IsNotNull(status);
+                        Assert.AreEqual(OrchestrationStatus.Completed, status.OrchestrationStatus);
+                        Assert.AreEqual(instanceId, status.OrchestrationInstance.InstanceId);
+                        Assert.AreEqual(largePropertyValue, JToken.Parse(status.Output).Value<string>());
+
+                        bool foundUnderExpectedPrefix = false;
+                        await foreach (BlobItem blob in blobServiceClient
+                            .GetBlobContainerClient(largeMessagesContainerName)
+                            .GetBlobsAsync(BlobTraits.None, BlobStates.None, expectedPrefix, CancellationToken.None))
+                        {
+                            foundUnderExpectedPrefix = true;
+                            break;
+                        }
+
+                        Assert.IsTrue(
+                            foundUnderExpectedPrefix,
+                            $"Expected offloaded history blobs for instance '{instanceId}' under prefix '{expectedPrefix}'.");
+                    }
+
+                    // Purge isolation: purging '.', '..', or '^4' must not delete each other's blobs or nested blobs of other instances.
+                    BlobContainerClient largeMessagesContainer = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName);
+                    string caretMessageBlobName = "^4/message-isolation-test.json.gz";
+                    string nestedDotVictimBlobName = "^4/history-victim/message-nested.json.gz";
+                    string nestedDotDotVictimBlobName = "^4^4/history-victim/message-nested.json.gz";
+                    string nestedCaretVictimBlobName = "^^4/history-victim/message-nested.json.gz";
+                    foreach (string extraBlobName in new[] { caretMessageBlobName, nestedDotVictimBlobName, nestedDotDotVictimBlobName, nestedCaretVictimBlobName })
+                    {
+                        using (var msgStream = new MemoryStream(Encoding.UTF8.GetBytes("isolation-msg"), writable: false))
+                        {
+                            await largeMessagesContainer.GetBlobClient(extraBlobName).UploadAsync(msgStream);
+                        }
+                    }
+
+                    await host.service.PurgeInstanceHistoryAsync(".");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4/history-"), "Purging '.' should delete direct '^4/history-' blobs.");
+                    Assert.IsTrue(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '.' must not delete '..' history blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '.' must not delete '^4' message blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedDotVictimBlobName).ExistsAsync()).Value, "Purging '.' must not delete nested '^4/history-victim/message-...' blobs.");
+
+                    await host.service.PurgeInstanceHistoryAsync("^4");
+                    Assert.IsFalse((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '^4' should delete '^4/message-' blobs.");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^^4/history-"), "Purging '^4' should delete direct '^^4/history-' blobs.");
+                    Assert.IsTrue(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '^4' must not delete '..' history blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedCaretVictimBlobName).ExistsAsync()).Value, "Purging '^4' must not delete nested '^^4/history-victim/message-...' blobs.");
+
+                    await host.service.PurgeInstanceHistoryAsync("..");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '..' should delete direct '^4^4/history-' blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedDotDotVictimBlobName).ExistsAsync()).Value, "Purging '..' must not delete nested '^4^4/history-victim/message-...' blobs.");
+
+                    static async Task<bool> HasDirectBlobWithPrefixAsync(BlobContainerClient container, string prefix)
+                    {
+                        await foreach (BlobItem blob in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, CancellationToken.None))
+                        {
+                            if (blob.Name.IndexOf('/', prefix.Length) < 0)
+                            {
+                                return true;
+                            }
+                        }
+
+                        return false;
+                    }
+
+                    // Upgrade compatibility: history rows persisted by a previous version with in-container './history-...'
+                    // references must still replay cleanly after upgrade, while out-of-container '../...' references fail.
+                    string legacyExecutionId = Guid.NewGuid().ToString("N");
+                    string legacyCanonicalBlobName = $"history-0000000000000000-ExecutionStarted-{Guid.NewGuid():N}-Input.json.gz";
+                    string legacyStoredBlobName = "./" + legacyCanonicalBlobName;
+                    string legacyInput = "legacy-input-" + Guid.NewGuid().ToString("N");
+
+                    byte[] compressedLegacyInput;
+                    using (var buffer = new MemoryStream())
+                    {
+                        using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+                        {
+                            byte[] raw = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(legacyInput));
+                            await gzip.WriteAsync(raw, 0, raw.Length);
+                        }
+
+                        compressedLegacyInput = buffer.ToArray();
+                    }
+
+                    using (var legacyStream = new MemoryStream(compressedLegacyInput, writable: false))
+                    {
+                        await blobServiceClient
+                            .GetBlobContainerClient(largeMessagesContainerName)
+                            .GetBlobClient(legacyCanonicalBlobName)
+                            .UploadAsync(legacyStream);
+                    }
+
+                    TableClient historyTable = new TableClient(connectionString, $"{taskHubName}History");
+                    await historyTable.UpsertEntityAsync(new TableEntity(".", "sentinel")
+                    {
+                        ["ExecutionId"] = legacyExecutionId,
+                        ["IsCheckpointComplete"] = true,
+                    });
+                    await historyTable.UpsertEntityAsync(new TableEntity(".", "0000000000000001")
+                    {
+                        ["ExecutionId"] = legacyExecutionId,
+                        ["EventType"] = nameof(EventType.ExecutionStarted),
+                        ["EventId"] = -1,
+                        ["Name"] = nameof(Orchestrations.Echo),
+                        ["Input"] = string.Empty,
+                        ["InputBlobName"] = legacyStoredBlobName,
+                        ["Timestamp"] = DateTime.UtcNow,
+                    });
+
+                    OrchestrationHistory replayed = await host.service.TrackingStore.GetHistoryEventsAsync(".", legacyExecutionId);
+                    ExecutionStartedEvent replayedStart = replayed.Events.OfType<ExecutionStartedEvent>().Single();
+                    Assert.AreEqual(legacyInput, JToken.Parse(replayedStart.Input).Value<string>());
+
+                    // Out-of-container persisted history references must still be rejected during replay.
+                    string poisonedExecutionId = Guid.NewGuid().ToString("N");
+                    await historyTable.UpsertEntityAsync(new TableEntity("..", "sentinel")
+                    {
+                        ["ExecutionId"] = poisonedExecutionId,
+                        ["IsCheckpointComplete"] = true,
+                    });
+                    await historyTable.UpsertEntityAsync(new TableEntity("..", "0000000000000001")
+                    {
+                        ["ExecutionId"] = poisonedExecutionId,
+                        ["EventType"] = nameof(EventType.ExecutionStarted),
+                        ["EventId"] = -1,
+                        ["Name"] = nameof(Orchestrations.Echo),
+                        ["Input"] = string.Empty,
+                        ["InputBlobName"] = $"../{siblingContainerName}/sentinel.json.gz",
+                        ["Timestamp"] = DateTime.UtcNow,
+                    });
+
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => host.service.TrackingStore.GetHistoryEventsAsync("..", poisonedExecutionId));
+                }
+                finally
+                {
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
+                }
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task SasConnectionString_AppLeaseAndLargeMessages_StayConfinedToContainer()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            if (!blobServiceClient.CanGenerateAccountSasUri)
+            {
+                Assert.Inconclusive("Test storage account connection string does not support account SAS generation.");
+            }
+
+            var queueServiceClient = new QueueServiceClient(connectionString);
+            var tableServiceClient = new TableServiceClient(connectionString);
+            var sasBuilder = new AccountSasBuilder(
+                AccountSasPermissions.All,
+                DateTimeOffset.UtcNow.AddMinutes(30),
+                AccountSasServices.All,
+                AccountSasResourceTypes.All);
+            string sasQuery = blobServiceClient.GenerateAccountSasUri(sasBuilder).Query.TrimStart('?');
+            // Reverse SAS query parameter order to verify Azure.Storage.Blobs query reserialization is accepted.
+            string reorderedSasQuery = string.Join("&", sasQuery.Split('&').Reverse());
+            string sasConnectionString =
+                $"BlobEndpoint={blobServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"QueueEndpoint={queueServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"TableEndpoint={tableServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
+                $"SharedAccessSignature={reorderedSasQuery}";
+
+            string siblingContainerName = "sibling-sas-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
+            string taskHubName = "ConfSas" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName.ToLowerInvariant()}-largemessages";
+            string largePayload = new string('s', 50 * 1024);
+
+            try
+            {
+                // Service initialization with UseAppLease = true constructs app-lease blobs from SAS-backed SDK clients.
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
+                    {
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(sasConnectionString);
+                        settings.TaskHubName = taskHubName;
+                        settings.UseAppLease = true;
+                    });
+                try
+                {
+                    await host.StartAsync();
+
+                    // Normal path: SAS-authenticated orchestration with >45 KB payload completes end-to-end.
+                    TestOrchestrationClient client = await host.StartOrchestrationAsync(
+                        typeof(Orchestrations.Echo),
+                        largePayload,
+                        instanceId: "order-sas-123");
+                    OrchestrationState completed = await client.WaitForCompletionAsync(StandardTimeout);
+                    Assert.IsNotNull(completed);
+                    Assert.AreEqual(OrchestrationStatus.Completed, completed.OrchestrationStatus);
+                    Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
+
+                    // Also verify a BlobServiceClient whose endpoint URI already carries a non-canonical SAS query.
+                    var endpointSasBlobServiceClient = new BlobServiceClient(
+                        new Uri($"{blobServiceClient.Uri.GetLeftPart(UriPartial.Path)}?{reorderedSasQuery}"));
+                    var endpointSasBlob = new Blob(endpointSasBlobServiceClient, largeMessagesContainerName, "order-sas-123/endpoint-sas.json.gz");
+                    await endpointSasBlob.UploadTextAsync("endpoint-sas-ok");
+                    Assert.AreEqual("endpoint-sas-ok", await endpointSasBlob.DownloadTextAsync());
+                    await endpointSasBlob.DeleteIfExistsAsync();
+
+                    // Traversal instance IDs must still be rejected under SAS authentication.
+                    var taskHubClient = new TaskHubClient(host.service);
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => taskHubClient.CreateOrchestrationInstanceAsync(
+                            typeof(Orchestrations.Echo),
+                            $"../{siblingContainerName}",
+                            largePayload));
+
+                    // MessageManager with SAS-configured client accepts query-free in-container references,
+                    // while still rejecting query-bearing external references (including SAS queries).
+                    var sasSettings = new AzureStorageOrchestrationServiceSettings
+                    {
+                        StorageAccountClientProvider = new StorageAccountClientProvider(sasConnectionString),
+                        TaskHubName = taskHubName,
+                    };
+                    var sasStorageClient = new AzureStorageClient(sasSettings);
+                    var messageManager = new MessageManager(sasSettings, sasStorageClient, largeMessagesContainerName);
+
+                    string blobName = "order-sas-123/message-sas-test.json.gz";
+                    string expectedContent = "sas-content-" + Guid.NewGuid().ToString("N");
+                    await messageManager.CompressAndUploadAsBytesAsync(Encoding.UTF8.GetBytes(expectedContent), blobName);
+
+                    string plainBlobUri = $"{blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.GetLeftPart(UriPartial.Path)}/{blobName}";
+                    Assert.IsTrue(messageManager.TryGetLargeMessageReference(plainBlobUri, out Uri resolvedUri));
+                    Assert.AreEqual(expectedContent, await messageManager.DownloadAndDecompressAsBytesAsync(resolvedUri));
+
+                    string externalSasUri = $"{plainBlobUri}?{sasQuery}";
+                    Assert.IsFalse(messageManager.TryGetLargeMessageReference(externalSasUri, out _));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(new Uri(externalSasUri)));
+
+                    string metadataQueryUri = $"{plainBlobUri}?comp=metadata";
+                    Assert.IsFalse(messageManager.TryGetLargeMessageReference(metadataQueryUri, out _));
+                    await Assert.ThrowsExceptionAsync<ArgumentException>(
+                        () => messageManager.DownloadAndDecompressAsBytesAsync(new Uri(metadataQueryUri)));
+
+                    // Sibling container must remain empty.
+                    List<string> siblingBlobs = new List<string>();
+                    await foreach (BlobItem item in siblingContainer.GetBlobsAsync())
+                    {
+                        siblingBlobs.Add(item.Name);
+                    }
+
+                    Assert.AreEqual(0, siblingBlobs.Count);
+                }
+                finally
+                {
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
+                }
+            }
+            finally
+            {
+                await siblingContainer.DeleteIfExistsAsync();
             }
         }
 

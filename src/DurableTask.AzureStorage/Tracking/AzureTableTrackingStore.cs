@@ -821,7 +821,31 @@ namespace DurableTask.AzureStorage.Tracking
             {
                 Task.Run(async () =>
                 {
-                    int storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId, cancellationToken);
+                    int storageOperations;
+                    string safeHistoryPrefix = GetSafeHistoryBlobPrefix(orchestrationInstanceStatus.PartitionKey);
+                    if (string.Equals(safeHistoryPrefix, sanitizedInstanceId, StringComparison.Ordinal))
+                    {
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId, cancellationToken);
+                    }
+                    else if (orchestrationInstanceStatus.PartitionKey == "." || orchestrationInstanceStatus.PartitionKey == "..")
+                    {
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(
+                            safeHistoryPrefix + "/history-",
+                            directChildrenOnly: true,
+                            cancellationToken);
+                    }
+                    else
+                    {
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(
+                            sanitizedInstanceId + "/message-",
+                            directChildrenOnly: true,
+                            cancellationToken);
+                        storageOperations += await this.messageManager.DeleteLargeMessageBlobs(
+                            safeHistoryPrefix + "/history-",
+                            directChildrenOnly: true,
+                            cancellationToken);
+                    }
+
                     Interlocked.Add(ref storageRequests, storageOperations);
                 }),
                 Task.Run(async () =>
@@ -1524,12 +1548,18 @@ namespace DurableTask.AzureStorage.Tracking
                 string blobPropertyName = GetBlobPropertyName(propertyName);
                 if (entity.TryGetValue(blobPropertyName, out object property) && property is string blobName)
                 {
-                    string decompressedMessage = await this.messageManager.DownloadAndDecompressAsBytesAsync(blobName, cancellationToken);
+                    string blobNameToRead = this.messageManager.TryResolveLegacyHistoryBlobName(
+                        blobName,
+                        entity.PartitionKey,
+                        out string resolvedBlobName)
+                        ? resolvedBlobName
+                        : blobName;
+                    string decompressedMessage = await this.messageManager.DownloadAndDecompressAsBytesAsync(blobNameToRead, cancellationToken);
                     entity[propertyName] = decompressedMessage;
                     entity.Remove(blobPropertyName);
 
                     // keep track of all the blobs associated with this execution
-                    listOfBlobs.Add(blobName);
+                    listOfBlobs.Add(blobNameToRead);
                 }
             }
         }
@@ -1538,6 +1568,24 @@ namespace DurableTask.AzureStorage.Tracking
         {
             // WARNING: Changing this is a breaking change!
             return originalPropertyName + "BlobName";
+        }
+
+        internal static string GetSafeHistoryBlobPrefix(string sanitizedInstanceId)
+        {
+            // KeySanitation.EscapePartitionKey already escapes '^' ("^^"), '/', '\', '#', '?', and control chars,
+            // so the only possible dot-segments are exact "." and "..".
+            // '^4' cannot collide with any EscapePartitionKey output because literal '^' is doubled.
+            if (sanitizedInstanceId == ".")
+            {
+                return "^4";
+            }
+
+            if (sanitizedInstanceId == "..")
+            {
+                return "^4^4";
+            }
+
+            return sanitizedInstanceId;
         }
 
         static string GetBlobName(TableEntity entity, string property)
@@ -1574,7 +1622,10 @@ namespace DurableTask.AzureStorage.Tracking
             // randomize the blob name to prevent accidental races in split-brain situations (#890)
             uint random = (uint)(new Random()).Next();
 
-            return $"{sanitizedInstanceId}/history-{sequenceNumber}-{eventType}-{random:X8}-{property}.json.gz";
+            string blobPrefix = GetSafeHistoryBlobPrefix(sanitizedInstanceId);
+            string blobName = $"{blobPrefix}/history-{sequenceNumber}-{eventType}-{random:X8}-{property}.json.gz";
+            Blob.ValidateBlobName(blobName, nameof(entity));
+            return blobName;
         }
 
         Task<TableQueryResults<TableEntity>> GetHistorySentinelAsync(string instanceId, CancellationToken cancellationToken)

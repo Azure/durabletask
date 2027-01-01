@@ -32,6 +32,7 @@ namespace DurableTask.AzureStorage.Storage
 
         public BlobContainer(AzureStorageClient azureStorageClient, BlobServiceClient blobServiceClient, string name)
         {
+            Blob.ValidateContainerName(name, nameof(name));
             this.azureStorageClient = azureStorageClient;
             this.containerName = name;
 

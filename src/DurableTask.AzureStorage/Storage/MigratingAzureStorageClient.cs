@@ -142,15 +142,60 @@ namespace DurableTask.AzureStorage.Storage
 
         public BlobContainerClient GetBlobContainerClient(BlobContainerClient original)
         {
+            if (original == null)
+            {
+                throw new ArgumentNullException(nameof(original));
+            }
+
+            Blob.ValidateContainerName(original.Name, nameof(original));
             return this.sasContainers.GetOrAdd(
                 original.Name,
                 name => new BlobContainerClient(original.Uri, this.migration.GetCredential('b', name), this.sasBlobOptions));
         }
 
+        internal bool HasCachedBlobContainerSas(string containerName)
+        {
+            return this.sasContainers.ContainsKey(containerName);
+        }
+
         public BlockBlobClient GetBlockBlobClient(BlockBlobClient original)
         {
-            return this.GetBlobContainerClient(
-                this.blobClient.GetBlobContainerClient(original.BlobContainerName)).GetBlockBlobClient(original.Name);
+            if (original == null)
+            {
+                throw new ArgumentNullException(nameof(original));
+            }
+
+            return this.GetBlockBlobClient(original, original.BlobContainerName);
+        }
+
+        internal BlockBlobClient GetBlockBlobClient(BlockBlobClient original, string expectedContainerName)
+        {
+            if (original == null)
+            {
+                throw new ArgumentNullException(nameof(original));
+            }
+
+            Blob.ValidateContainerName(expectedContainerName, nameof(expectedContainerName));
+            Blob.ValidateBlobName(original.Name, nameof(original));
+
+            BlobContainerClient expectedContainerClient = this.blobClient.GetBlobContainerClient(expectedContainerName);
+            if (!Blob.IsSdkClientInContainer(original.Uri, expectedContainerClient.Uri))
+            {
+                throw new ArgumentException(
+                    $"Blob URI must belong to container '{expectedContainerName}'.",
+                    nameof(original));
+            }
+
+            BlobContainerClient sasContainerClient = this.GetBlobContainerClient(expectedContainerClient);
+            BlockBlobClient sasBlobClient = sasContainerClient.GetBlockBlobClient(original.Name);
+            if (!Blob.IsSdkClientInContainer(sasBlobClient.Uri, sasContainerClient.Uri))
+            {
+                throw new ArgumentException(
+                    $"Blob '{original.Name}' must resolve within container '{expectedContainerName}'.",
+                    nameof(original));
+            }
+
+            return sasBlobClient;
         }
 
         public override Blob GetBlobReference(string container, string blobName)
