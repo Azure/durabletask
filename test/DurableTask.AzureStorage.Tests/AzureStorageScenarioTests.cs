@@ -1695,32 +1695,44 @@ namespace DurableTask.AzureStorage.Tests
                             $"Expected offloaded history blobs for instance '{instanceId}' under prefix '{expectedPrefix}'.");
                     }
 
-                    // Purge isolation: purging '.' must not delete '..' or '^4' blobs, and purging '^4' must not delete '..' blobs.
+                    // Purge isolation: purging '.', '..', or '^4' must not delete each other's blobs or nested blobs of other instances.
                     BlobContainerClient largeMessagesContainer = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName);
                     string caretMessageBlobName = "^4/message-isolation-test.json.gz";
-                    using (var msgStream = new MemoryStream(Encoding.UTF8.GetBytes("caret-msg"), writable: false))
+                    string nestedDotVictimBlobName = "^4/history-victim/message-nested.json.gz";
+                    string nestedDotDotVictimBlobName = "^4^4/history-victim/message-nested.json.gz";
+                    string nestedCaretVictimBlobName = "^^4/history-victim/message-nested.json.gz";
+                    foreach (string extraBlobName in new[] { caretMessageBlobName, nestedDotVictimBlobName, nestedDotDotVictimBlobName, nestedCaretVictimBlobName })
                     {
-                        await largeMessagesContainer.GetBlobClient(caretMessageBlobName).UploadAsync(msgStream);
+                        using (var msgStream = new MemoryStream(Encoding.UTF8.GetBytes("isolation-msg"), writable: false))
+                        {
+                            await largeMessagesContainer.GetBlobClient(extraBlobName).UploadAsync(msgStream);
+                        }
                     }
 
                     await host.service.PurgeInstanceHistoryAsync(".");
-                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4/history-"), "Purging '.' should delete '^4/history-' blobs.");
-                    Assert.IsTrue(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '.' must not delete '..' history blobs.");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4/history-"), "Purging '.' should delete direct '^4/history-' blobs.");
+                    Assert.IsTrue(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '.' must not delete '..' history blobs.");
                     Assert.IsTrue((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '.' must not delete '^4' message blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedDotVictimBlobName).ExistsAsync()).Value, "Purging '.' must not delete nested '^4/history-victim/message-...' blobs.");
 
                     await host.service.PurgeInstanceHistoryAsync("^4");
                     Assert.IsFalse((await largeMessagesContainer.GetBlobClient(caretMessageBlobName).ExistsAsync()).Value, "Purging '^4' should delete '^4/message-' blobs.");
-                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^^4/history-"), "Purging '^4' should delete '^^4/history-' blobs.");
-                    Assert.IsTrue(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '^4' must not delete '..' history blobs.");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^^4/history-"), "Purging '^4' should delete direct '^^4/history-' blobs.");
+                    Assert.IsTrue(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '^4' must not delete '..' history blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedCaretVictimBlobName).ExistsAsync()).Value, "Purging '^4' must not delete nested '^^4/history-victim/message-...' blobs.");
 
                     await host.service.PurgeInstanceHistoryAsync("..");
-                    Assert.IsFalse(await HasAnyBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '..' should delete '^4^4/history-' blobs.");
+                    Assert.IsFalse(await HasDirectBlobWithPrefixAsync(largeMessagesContainer, "^4^4/history-"), "Purging '..' should delete direct '^4^4/history-' blobs.");
+                    Assert.IsTrue((await largeMessagesContainer.GetBlobClient(nestedDotDotVictimBlobName).ExistsAsync()).Value, "Purging '..' must not delete nested '^4^4/history-victim/message-...' blobs.");
 
-                    static async Task<bool> HasAnyBlobWithPrefixAsync(BlobContainerClient container, string prefix)
+                    static async Task<bool> HasDirectBlobWithPrefixAsync(BlobContainerClient container, string prefix)
                     {
-                        await foreach (BlobItem _ in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, CancellationToken.None))
+                        await foreach (BlobItem blob in container.GetBlobsAsync(BlobTraits.None, BlobStates.None, prefix, CancellationToken.None))
                         {
-                            return true;
+                            if (blob.Name.IndexOf('/', prefix.Length) < 0)
+                            {
+                                return true;
+                            }
                         }
 
                         return false;

@@ -399,19 +399,30 @@ namespace DurableTask.AzureStorage
             return blobName;
         }
 
-        public async Task<int> DeleteLargeMessageBlobs(string sanitizedInstanceId, CancellationToken cancellationToken = default)
+        public Task<int> DeleteLargeMessageBlobs(string sanitizedInstanceId, CancellationToken cancellationToken = default)
+        {
+            return this.DeleteLargeMessageBlobs(sanitizedInstanceId, directChildrenOnly: false, cancellationToken);
+        }
+
+        internal async Task<int> DeleteLargeMessageBlobs(string prefix, bool directChildrenOnly, CancellationToken cancellationToken = default)
         {
             int storageOperationCount = 0;
 
             try
             {
-                await foreach (Page<Blob> page in this.blobContainer.ListBlobsAsync(sanitizedInstanceId, cancellationToken).AsPages())
+                await foreach (Page<Blob> page in this.blobContainer.ListBlobsAsync(prefix, cancellationToken).AsPages())
                 {
                     storageOperationCount++;
 
-                    await Task.WhenAll(page.Values.Select(b => b.DeleteIfExistsAsync(cancellationToken)));
+                    Blob[] selected = directChildrenOnly
+                        ? page.Values.Where(b =>
+                            b.Name.StartsWith(prefix, StringComparison.Ordinal) &&
+                            b.Name.IndexOf('/', prefix.Length) < 0).ToArray()
+                        : page.Values.ToArray();
 
-                    storageOperationCount += page.Values.Count;
+                    await Task.WhenAll(selected.Select(b => b.DeleteIfExistsAsync(cancellationToken)));
+
+                    storageOperationCount += selected.Length;
                 }
 
                 // Count the list operation even if no blobs found (the initial list request still happened)

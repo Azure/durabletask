@@ -829,12 +829,21 @@ namespace DurableTask.AzureStorage.Tracking
                     }
                     else if (orchestrationInstanceStatus.PartitionKey == "." || orchestrationInstanceStatus.PartitionKey == "..")
                     {
-                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(safeHistoryPrefix + "/history-", cancellationToken);
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(
+                            safeHistoryPrefix + "/history-",
+                            directChildrenOnly: true,
+                            cancellationToken);
                     }
                     else
                     {
-                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(sanitizedInstanceId + "/message-", cancellationToken);
-                        storageOperations += await this.messageManager.DeleteLargeMessageBlobs(safeHistoryPrefix + "/history-", cancellationToken);
+                        storageOperations = await this.messageManager.DeleteLargeMessageBlobs(
+                            sanitizedInstanceId + "/message-",
+                            directChildrenOnly: true,
+                            cancellationToken);
+                        storageOperations += await this.messageManager.DeleteLargeMessageBlobs(
+                            safeHistoryPrefix + "/history-",
+                            directChildrenOnly: true,
+                            cancellationToken);
                     }
 
                     Interlocked.Add(ref storageRequests, storageOperations);
