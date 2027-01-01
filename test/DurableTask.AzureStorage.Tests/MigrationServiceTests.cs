@@ -629,30 +629,9 @@ namespace DurableTask.AzureStorage.Tests
                         () => client.RaiseEventAsync(new OrchestrationInstance { InstanceId = traversalId }, "EventRaised", largePayload));
                 }
 
-                // Direct MigratingAzureStorageClient checks: traversal names, encoded URIs, and already-escaped BlockBlobClients must be rejected without caching a sibling SAS.
-                MigratingAzureStorageClient migratingClient = new(this.settings, this.migrationId);
-                await migratingClient.InitializeMigrationAsync();
-                try
-                {
-                    Assert.ThrowsException<ArgumentException>(
-                        () => migratingClient.GetBlobContainerReference(largeMessagesContainerName).GetBlobReference($"../{siblingContainerName}/{sentinelBlobName}"));
-
-                    string largeMessagesBaseUri = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.AbsoluteUri;
-                    Assert.ThrowsException<ArgumentException>(
-                        () => migratingClient.GetBlobReference(new Uri($"{largeMessagesBaseUri}/%2e%2e%2f{siblingContainerName}/{sentinelBlobName}")));
-
-                    BlockBlobClient escapedClient = blobServiceClient
-                        .GetBlobContainerClient(largeMessagesContainerName)
-                        .GetBlockBlobClient($"../{siblingContainerName}/{sentinelBlobName}");
-                    Assert.ThrowsException<ArgumentException>(
-                        () => migratingClient.GetBlockBlobClient(escapedClient, largeMessagesContainerName));
-
-                    Assert.IsFalse(migratingClient.HasCachedBlobContainerSas(siblingContainerName));
-                }
-                finally
-                {
-                    await migratingClient.StopMigrationTokenRefreshAsync();
-                }
+                // Observe SAS caching on the orchestration service's own migration client.
+                Assert.IsTrue(service.HasCachedMigrationBlobContainerSas(largeMessagesContainerName));
+                Assert.IsFalse(service.HasCachedMigrationBlobContainerSas(siblingContainerName));
 
                 // Verify the sibling container still has only the original sentinel blob.
                 List<string> siblingBlobs = new();
@@ -668,6 +647,40 @@ namespace DurableTask.AzureStorage.Tests
             finally
             {
                 await siblingContainer.DeleteIfExistsAsync();
+            }
+        }
+
+        [TestMethod]
+        public async Task MigrationClient_TraversalBlobReference_DoesNotMintSiblingContainerSas()
+        {
+            string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            BlobServiceClient blobServiceClient = new(connectionString);
+            string siblingContainerName = "sibling-migclient-" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{this.settings.TaskHubName.ToLowerInvariant()}-largemessages";
+            const string sentinelBlobName = "sentinel.json.gz";
+
+            MigratingAzureStorageClient migratingClient = new(this.settings, this.migrationId);
+            await migratingClient.InitializeMigrationAsync();
+            try
+            {
+                Assert.ThrowsException<ArgumentException>(
+                    () => migratingClient.GetBlobContainerReference(largeMessagesContainerName).GetBlobReference($"../{siblingContainerName}/{sentinelBlobName}"));
+
+                string largeMessagesBaseUri = blobServiceClient.GetBlobContainerClient(largeMessagesContainerName).Uri.AbsoluteUri;
+                Assert.ThrowsException<ArgumentException>(
+                    () => migratingClient.GetBlobReference(new Uri($"{largeMessagesBaseUri}/%2e%2e%2f{siblingContainerName}/{sentinelBlobName}")));
+
+                BlockBlobClient escapedClient = blobServiceClient
+                    .GetBlobContainerClient(largeMessagesContainerName)
+                    .GetBlockBlobClient($"../{siblingContainerName}/{sentinelBlobName}");
+                Assert.ThrowsException<ArgumentException>(
+                    () => migratingClient.GetBlockBlobClient(escapedClient, largeMessagesContainerName));
+
+                Assert.IsFalse(migratingClient.HasCachedBlobContainerSas(siblingContainerName));
+            }
+            finally
+            {
+                await migratingClient.StopMigrationTokenRefreshAsync();
             }
         }
     }

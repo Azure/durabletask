@@ -27,6 +27,7 @@ namespace DurableTask.AzureStorage
     using Azure;
     using Azure.Storage.Blobs;
     using Azure.Storage.Blobs.Models;
+    using Azure.Storage.Blobs.Specialized;
     using Azure.Storage.Queues.Models;
     using DurableTask.AzureStorage.Storage;
     using Newtonsoft.Json;
@@ -283,6 +284,41 @@ namespace DurableTask.AzureStorage
 
             Blob blob = this.blobContainer.GetBlobReference(blobName);
             return await DownloadAndDecompressAsBytesAsync(blob, cancellationToken);
+        }
+
+        /// <summary>
+        /// Resolves a persisted history <c>*BlobName</c> written by an earlier version whose SDK
+        /// normalization stayed strictly inside this task hub's large-message container (for example,
+        /// <c>./history-...</c> for an instance ID of <c>.</c>), without relaxing runtime validation.
+        /// </summary>
+        internal bool TryResolveLegacyHistoryBlobName(string blobName, string expectedPartitionKey, out string resolvedBlobName)
+        {
+            if (!string.IsNullOrEmpty(blobName) && !Blob.HasTraversalSegment(blobName))
+            {
+                resolvedBlobName = blobName;
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(blobName) &&
+                !string.IsNullOrEmpty(expectedPartitionKey) &&
+                blobName.StartsWith(expectedPartitionKey + "/history-", StringComparison.Ordinal))
+            {
+                Uri containerUri = this.blobContainer.GetBlobContainerUri();
+                var legacyContainer = new BlobContainerClient(containerUri);
+                Uri resolvedUri = new Uri(legacyContainer.GetBlockBlobClient(blobName).Uri.AbsoluteUri);
+                if (Blob.IsSdkClientInContainer(resolvedUri, containerUri))
+                {
+                    string canonicalBlobName = new BlobUriBuilder(resolvedUri).BlobName;
+                    if (!string.IsNullOrEmpty(canonicalBlobName) && !Blob.HasTraversalSegment(canonicalBlobName))
+                    {
+                        resolvedBlobName = canonicalBlobName;
+                        return true;
+                    }
+                }
+            }
+
+            resolvedBlobName = null;
+            return false;
         }
 
         public Task<string> DownloadAndDecompressAsBytesAsync(Uri blobUri, CancellationToken cancellationToken = default)

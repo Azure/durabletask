@@ -14,6 +14,7 @@
 namespace DurableTask.AzureStorage.Storage
 {
     using System;
+    using System.Collections.Generic;
     using System.IO;
     using System.Text;
     using System.Threading;
@@ -189,7 +190,7 @@ namespace DurableTask.AzureStorage.Storage
             }
 
             bool queryAllowed = allowConfiguredQuery
-                ? string.Equals(candidate.Query, containerUri.Query, StringComparison.Ordinal)
+                ? AreQueriesEquivalent(candidate.Query, containerUri.Query)
                 : candidate.Query.Length == 0;
 
             string containerPath = containerUri.AbsolutePath.TrimEnd('/') + "/";
@@ -246,7 +247,7 @@ namespace DurableTask.AzureStorage.Storage
             }
 
             bool queryAllowed = candidate.Query.Length == 0 ||
-                (accountUri.Query.Length > 0 && string.Equals(candidate.Query, accountUri.Query, StringComparison.Ordinal));
+                (accountUri.Query.Length > 0 && AreQueriesEquivalent(candidate.Query, accountUri.Query));
 
             string accountPath = accountUri.AbsolutePath.TrimEnd('/') + "/";
             return candidate.Scheme == accountUri.Scheme &&
@@ -257,6 +258,60 @@ namespace DurableTask.AzureStorage.Storage
                 candidate.Fragment.Length == 0 &&
                 candidate.AbsolutePath.StartsWith(accountPath, StringComparison.Ordinal) &&
                 candidate.AbsolutePath.Length > accountPath.Length;
+        }
+
+        static bool AreQueriesEquivalent(string queryA, string queryB)
+        {
+            if (string.Equals(queryA, queryB, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            string trimmedA = queryA.TrimStart('?');
+            string trimmedB = queryB.TrimStart('?');
+            if (trimmedA.Length == 0 || trimmedB.Length == 0)
+            {
+                return trimmedA.Length == trimmedB.Length;
+            }
+
+            List<KeyValuePair<string, string>> paramsA = ParseNormalizedQueryParameters(trimmedA);
+            List<KeyValuePair<string, string>> paramsB = ParseNormalizedQueryParameters(trimmedB);
+            if (paramsA.Count != paramsB.Count)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < paramsA.Count; i++)
+            {
+                if (!string.Equals(paramsA[i].Key, paramsB[i].Key, StringComparison.Ordinal) ||
+                    !string.Equals(paramsA[i].Value, paramsB[i].Value, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        static List<KeyValuePair<string, string>> ParseNormalizedQueryParameters(string trimmedQuery)
+        {
+            string[] parts = trimmedQuery.Split('&');
+            var result = new List<KeyValuePair<string, string>>(parts.Length);
+            foreach (string part in parts)
+            {
+                int eq = part.IndexOf('=');
+                string key = Uri.UnescapeDataString(eq >= 0 ? part.Substring(0, eq) : part);
+                string value = eq >= 0 ? Uri.UnescapeDataString(part.Substring(eq + 1)) : string.Empty;
+                result.Add(new KeyValuePair<string, string>(key, value));
+            }
+
+            result.Sort((a, b) =>
+            {
+                int keyComparison = StringComparer.Ordinal.Compare(a.Key, b.Key);
+                return keyComparison != 0 ? keyComparison : StringComparer.Ordinal.Compare(a.Value, b.Value);
+            });
+
+            return result;
         }
 
         public string Name => this.blockBlobClient.Name;

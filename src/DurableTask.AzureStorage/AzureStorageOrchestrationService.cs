@@ -82,6 +82,11 @@ namespace DurableTask.AzureStorage
 
         internal bool IsMigrationEnding => this.MigrationClient?.IsMigrationEnding == true;
 
+        internal bool HasCachedMigrationBlobContainerSas(string containerName)
+        {
+            return this.MigrationClient?.HasCachedBlobContainerSas(containerName) == true;
+        }
+
         /// <summary>
         /// Initializes a new instance of the <see cref="AzureStorageOrchestrationService"/> class.
         /// </summary>

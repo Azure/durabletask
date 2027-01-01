@@ -1425,9 +1425,9 @@ namespace DurableTask.AzureStorage.Tests
                         settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
                         settings.TaskHubName = taskHubName;
                     });
-                await host.StartAsync();
                 try
                 {
+                    await host.StartAsync();
                     var taskHubClient = new TaskHubClient(host.service);
 
                     // Control: valid instance IDs (including dots and non-traversal slashes) complete end-to-end with >45 KB payloads.
@@ -1483,8 +1483,14 @@ namespace DurableTask.AzureStorage.Tests
                 }
                 finally
                 {
-                    await host.StopAsync();
-                    await host.service.DeleteAsync();
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
                 }
             }
             finally
@@ -1618,59 +1624,161 @@ namespace DurableTask.AzureStorage.Tests
         public async Task LargeHistoryProperty_DotDotInstanceId_DoesNotEscapeLargeMessageContainer()
         {
             string connectionString = TestHelpers.GetTestStorageAccountConnectionString();
+            var blobServiceClient = new BlobServiceClient(connectionString);
+            string siblingContainerName = "sibling-hist-" + Guid.NewGuid().ToString("N");
+            BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
+            await siblingContainer.CreateAsync(PublicAccessType.None);
+
             string taskHubName = "ConfHist" + Guid.NewGuid().ToString("N");
+            string largeMessagesContainerName = $"{taskHubName.ToLowerInvariant()}-largemessages";
             string largePropertyValue = new string('h', 70 * 1024);
 
-            using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
-                enableExtendedSessions: false,
-                modifySettingsAction: settings =>
-                {
-                    settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
-                    settings.TaskHubName = taskHubName;
-                });
-            await host.StartAsync();
             try
             {
-                // Control: instance IDs containing dots (but not bare '.' or '..' segments) persist large history properties cleanly.
-                TestOrchestrationClient dottedClient = await host.StartOrchestrationAsync(
-                    typeof(Orchestrations.Echo),
-                    largePropertyValue,
-                    instanceId: "order.123");
-                OrchestrationState dottedStatus = await dottedClient.WaitForCompletionAsync(StandardTimeout);
-                Assert.IsNotNull(dottedStatus);
-                Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus.OrchestrationStatus);
-                Assert.AreEqual(largePropertyValue, JToken.Parse(dottedStatus.Output).Value<string>());
-
-                // Bare '..' and '.' survive KeySanitation.EscapePartitionKey unchanged and must be rejected before writing blobs.
-                foreach (string dotInstanceId in new[] { "..", "." })
-                {
-                    ExecutionStartedEvent largeStart = new ExecutionStartedEvent(-1, largePropertyValue)
+                using TestOrchestrationHost host = TestHelpers.GetTestOrchestrationHost(
+                    enableExtendedSessions: false,
+                    modifySettingsAction: settings =>
                     {
-                        Name = nameof(Orchestrations.Echo),
-                        OrchestrationInstance = new OrchestrationInstance
-                        {
-                            InstanceId = dotInstanceId,
-                            ExecutionId = Guid.NewGuid().ToString("N"),
-                        },
+                        settings.StorageAccountClientProvider = new StorageAccountClientProvider(connectionString);
+                        settings.TaskHubName = taskHubName;
+                    });
+                try
+                {
+                    await host.StartAsync();
+
+                    // Control: instance IDs containing dots (but not bare '.' or '..') persist large history properties cleanly.
+                    TestOrchestrationClient dottedClient = await host.StartOrchestrationAsync(
+                        typeof(Orchestrations.Echo),
+                        largePropertyValue,
+                        instanceId: "order.123");
+                    OrchestrationState dottedStatus = await dottedClient.WaitForCompletionAsync(StandardTimeout);
+                    Assert.IsNotNull(dottedStatus);
+                    Assert.AreEqual(OrchestrationStatus.Completed, dottedStatus.OrchestrationStatus);
+                    Assert.AreEqual(largePropertyValue, JToken.Parse(dottedStatus.Output).Value<string>());
+
+                    // Accepted inline starts with bare '.' or '..' must offload large history properties using
+                    // collision-free, container-confined prefixes ('^4' / '^4^4') without getting stuck on checkpoint retries.
+                    (string instanceId, string expectedPrefix)[] inlineCases =
+                    {
+                        (".", "^4/"),
+                        ("..", "^4^4/"),
+                        ("^4", "^^4/"),
                     };
+                    List<TestInstance<string>> inlineInstances = await host.StartInlineOrchestrations<string, string>(
+                        count: inlineCases.Length,
+                        instanceIdGenerator: i => inlineCases[i].instanceId,
+                        inputGenerator: _ => "inline-start",
+                        orchestrationName: "LargeOutputInline",
+                        version: string.Empty,
+                        implementation: (ctx, input) => Task.FromResult(largePropertyValue));
+
+                    for (int i = 0; i < inlineCases.Length; i++)
+                    {
+                        (string instanceId, string expectedPrefix) = inlineCases[i];
+                        OrchestrationState status = await inlineInstances[i].WaitForCompletion(StandardTimeout);
+                        Assert.IsNotNull(status);
+                        Assert.AreEqual(OrchestrationStatus.Completed, status.OrchestrationStatus);
+                        Assert.AreEqual(instanceId, status.OrchestrationInstance.InstanceId);
+                        Assert.AreEqual(largePropertyValue, JToken.Parse(status.Output).Value<string>());
+
+                        bool foundUnderExpectedPrefix = false;
+                        await foreach (BlobItem blob in blobServiceClient
+                            .GetBlobContainerClient(largeMessagesContainerName)
+                            .GetBlobsAsync(BlobTraits.None, BlobStates.None, expectedPrefix, CancellationToken.None))
+                        {
+                            foundUnderExpectedPrefix = true;
+                            break;
+                        }
+
+                        Assert.IsTrue(
+                            foundUnderExpectedPrefix,
+                            $"Expected offloaded history blobs for instance '{instanceId}' under prefix '{expectedPrefix}'.");
+                    }
+
+                    // Upgrade compatibility: history rows persisted by a previous version with in-container './history-...'
+                    // references must still replay cleanly after upgrade, while out-of-container '../...' references fail.
+                    string legacyExecutionId = Guid.NewGuid().ToString("N");
+                    string legacyCanonicalBlobName = $"history-0000000000000000-ExecutionStarted-{Guid.NewGuid():N}-Input.json.gz";
+                    string legacyStoredBlobName = "./" + legacyCanonicalBlobName;
+                    string legacyInput = "legacy-input-" + Guid.NewGuid().ToString("N");
+
+                    byte[] compressedLegacyInput;
+                    using (var buffer = new MemoryStream())
+                    {
+                        using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal, leaveOpen: true))
+                        {
+                            byte[] raw = Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(legacyInput));
+                            await gzip.WriteAsync(raw, 0, raw.Length);
+                        }
+
+                        compressedLegacyInput = buffer.ToArray();
+                    }
+
+                    using (var legacyStream = new MemoryStream(compressedLegacyInput, writable: false))
+                    {
+                        await blobServiceClient
+                            .GetBlobContainerClient(largeMessagesContainerName)
+                            .GetBlobClient(legacyCanonicalBlobName)
+                            .UploadAsync(legacyStream);
+                    }
+
+                    TableClient historyTable = new TableClient(connectionString, $"{taskHubName}History");
+                    await historyTable.UpsertEntityAsync(new TableEntity(".", "sentinel")
+                    {
+                        ["ExecutionId"] = legacyExecutionId,
+                        ["IsCheckpointComplete"] = true,
+                    });
+                    await historyTable.UpsertEntityAsync(new TableEntity(".", "0000000000000001")
+                    {
+                        ["ExecutionId"] = legacyExecutionId,
+                        ["EventType"] = nameof(EventType.ExecutionStarted),
+                        ["EventId"] = -1,
+                        ["Name"] = nameof(Orchestrations.Echo),
+                        ["Input"] = string.Empty,
+                        ["InputBlobName"] = legacyStoredBlobName,
+                        ["Timestamp"] = DateTime.UtcNow,
+                    });
+
+                    OrchestrationHistory replayed = await host.service.TrackingStore.GetHistoryEventsAsync(".", legacyExecutionId);
+                    ExecutionStartedEvent replayedStart = replayed.Events.OfType<ExecutionStartedEvent>().Single();
+                    Assert.AreEqual(legacyInput, JToken.Parse(replayedStart.Input).Value<string>());
+
+                    // Out-of-container persisted history references must still be rejected during replay.
+                    string poisonedExecutionId = Guid.NewGuid().ToString("N");
+                    await historyTable.UpsertEntityAsync(new TableEntity("..", "sentinel")
+                    {
+                        ["ExecutionId"] = poisonedExecutionId,
+                        ["IsCheckpointComplete"] = true,
+                    });
+                    await historyTable.UpsertEntityAsync(new TableEntity("..", "0000000000000001")
+                    {
+                        ["ExecutionId"] = poisonedExecutionId,
+                        ["EventType"] = nameof(EventType.ExecutionStarted),
+                        ["EventId"] = -1,
+                        ["Name"] = nameof(Orchestrations.Echo),
+                        ["Input"] = string.Empty,
+                        ["InputBlobName"] = $"../{siblingContainerName}/sentinel.json.gz",
+                        ["Timestamp"] = DateTime.UtcNow,
+                    });
 
                     await Assert.ThrowsExceptionAsync<ArgumentException>(
-                        () => host.service.TrackingStore.SetNewExecutionAsync(
-                            largeStart,
-                            eTag: null,
-                            inputPayloadOverride: null,
-                            sequenceNumber: 0));
-
-                    await Assert.ThrowsExceptionAsync<ArgumentException>(
-                        () => host.service.TrackingStore.UpdateStatusForTerminationAsync(
-                            dotInstanceId,
-                            new ExecutionTerminatedEvent(-1, largePropertyValue)));
+                        () => host.service.TrackingStore.GetHistoryEventsAsync("..", poisonedExecutionId));
+                }
+                finally
+                {
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
                 }
             }
             finally
             {
-                await host.StopAsync();
-                await host.service.DeleteAsync();
+                await siblingContainer.DeleteIfExistsAsync();
             }
         }
 
@@ -1692,11 +1800,13 @@ namespace DurableTask.AzureStorage.Tests
                 AccountSasServices.All,
                 AccountSasResourceTypes.All);
             string sasQuery = blobServiceClient.GenerateAccountSasUri(sasBuilder).Query.TrimStart('?');
+            // Reverse SAS query parameter order to verify Azure.Storage.Blobs query reserialization is accepted.
+            string reorderedSasQuery = string.Join("&", sasQuery.Split('&').Reverse());
             string sasConnectionString =
                 $"BlobEndpoint={blobServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
                 $"QueueEndpoint={queueServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
                 $"TableEndpoint={tableServiceClient.Uri.GetLeftPart(UriPartial.Path)};" +
-                $"SharedAccessSignature={sasQuery}";
+                $"SharedAccessSignature={reorderedSasQuery}";
 
             string siblingContainerName = "sibling-sas-" + Guid.NewGuid().ToString("N");
             BlobContainerClient siblingContainer = blobServiceClient.GetBlobContainerClient(siblingContainerName);
@@ -1717,9 +1827,10 @@ namespace DurableTask.AzureStorage.Tests
                         settings.TaskHubName = taskHubName;
                         settings.UseAppLease = true;
                     });
-                await host.StartAsync();
                 try
                 {
+                    await host.StartAsync();
+
                     // Normal path: SAS-authenticated orchestration with >45 KB payload completes end-to-end.
                     TestOrchestrationClient client = await host.StartOrchestrationAsync(
                         typeof(Orchestrations.Echo),
@@ -1729,6 +1840,14 @@ namespace DurableTask.AzureStorage.Tests
                     Assert.IsNotNull(completed);
                     Assert.AreEqual(OrchestrationStatus.Completed, completed.OrchestrationStatus);
                     Assert.AreEqual(largePayload, JToken.Parse(completed.Output).Value<string>());
+
+                    // Also verify a BlobServiceClient whose endpoint URI already carries a non-canonical SAS query.
+                    var endpointSasBlobServiceClient = new BlobServiceClient(
+                        new Uri($"{blobServiceClient.Uri.GetLeftPart(UriPartial.Path)}?{reorderedSasQuery}"));
+                    var endpointSasBlob = new Blob(endpointSasBlobServiceClient, largeMessagesContainerName, "order-sas-123/endpoint-sas.json.gz");
+                    await endpointSasBlob.UploadTextAsync("endpoint-sas-ok");
+                    Assert.AreEqual("endpoint-sas-ok", await endpointSasBlob.DownloadTextAsync());
+                    await endpointSasBlob.DeleteIfExistsAsync();
 
                     // Traversal instance IDs must still be rejected under SAS authentication.
                     var taskHubClient = new TaskHubClient(host.service);
@@ -1777,8 +1896,14 @@ namespace DurableTask.AzureStorage.Tests
                 }
                 finally
                 {
-                    await host.StopAsync();
-                    await host.service.DeleteAsync();
+                    try
+                    {
+                        await host.StopAsync();
+                    }
+                    finally
+                    {
+                        await host.service.DeleteAsync();
+                    }
                 }
             }
             finally
